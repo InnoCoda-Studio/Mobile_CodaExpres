@@ -4,7 +4,6 @@ import React, {
   useEffect,
   useRef,
 } from "react";
-
 import {
   View,
   Text,
@@ -16,6 +15,8 @@ import {
   ScrollView,
   KeyboardAvoidingView,
   Platform,
+  Image,
+  ImageSourcePropType,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Mapbox from "@rnmapbox/maps";
@@ -35,6 +36,7 @@ type Props = {
   vehicle: RideOption;
   onBack: () => void;
   onEditLocations: () => void;
+  onChangeVehicle?: () => void;
   onConfirm: (details: {
     pickupContactName: string;
     pickupContactPhone: string;
@@ -42,6 +44,11 @@ type Props = {
     dropoffContactPhone: string;
     packageType: string;
     descriptions: string;
+    finalPrice: string;
+    numericPrice: number;
+    vehicleId: string;
+    vehicleName: string;
+    distanceKm: number | null;
   }) => void | Promise<void>;
 };
 
@@ -53,18 +60,40 @@ type RouteGeometry = {
 };
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
+const MAX_BICYCLE_DISTANCE_KM = 8.0;
 
-const isValidCoordinates = (
-  value: unknown
-): value is Coordinates => {
+const VEHICLE_IMAGES: Record<string, ImageSourcePropType> = {
+  bicycle: require("../../assets/bisycle_move.png"),
+  motorcycle: require("../../assets/bike-man-on-rider.png"),
+  bike: require("../../assets/bike-man-on-rider.png"),
+  car: require("../../assets/car.png"),
+  van: require("../../assets/car.png"),
+};
+
+const getVehicleImage = (vehicle: RideOption): ImageSourcePropType => {
+  const key = `${vehicle.id || ""} ${vehicle.name || ""}`.toLowerCase();
+  if (key.includes("bicycle") || key.includes("pedal")) {
+    return VEHICLE_IMAGES.bicycle;
+  }
+  if (key.includes("car") || key.includes("sedan")) {
+    return VEHICLE_IMAGES.car;
+  }
+  if (key.includes("van") || key.includes("truck") || key.includes("bus")) {
+    return VEHICLE_IMAGES.van;
+  }
+  return VEHICLE_IMAGES.motorcycle;
+};
+
+const isBicycleTier = (vehicle: RideOption): boolean => {
+  const key = `${vehicle.id || ""} ${vehicle.name || ""}`.toLowerCase();
+  return key.includes("bicycle") || key.includes("pedal");
+};
+
+const isValidCoordinates = (value: unknown): value is Coordinates => {
   return (
     Array.isArray(value) &&
     value.length === 2 &&
-    value.every(
-      (n) =>
-        typeof n === "number" &&
-        Number.isFinite(n)
-    ) &&
+    value.every((n) => typeof n === "number" && Number.isFinite(n)) &&
     Math.abs(value[0]) <= 180 &&
     Math.abs(value[1]) <= 90
   );
@@ -75,6 +104,7 @@ export default function DeliveryReviewScreen({
   vehicle,
   onBack,
   onEditLocations,
+  onChangeVehicle,
   onConfirm,
 }: Props) {
   const insets = useSafeAreaInsets();
@@ -87,15 +117,12 @@ export default function DeliveryReviewScreen({
   const [routeLoading, setRouteLoading] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
 
-  const [routeGeometry, setRouteGeometry] =
-    useState<RouteGeometry | null>(null);
-
+  const [routeGeometry, setRouteGeometry] = useState<RouteGeometry | null>(null);
   const [distanceKm, setDistanceKm] = useState<number | null>(null);
   const [durationMin, setDurationMin] = useState<number | null>(null);
 
-  // Prefilled & wider contact fields (editable)
   const [pickupContactName, setPickupContactName] = useState("Sender");
-  const [pickupContactPhone, setPickupContactPhone] = useState(""); // Prefilled from login session
+  const [pickupContactPhone, setPickupContactPhone] = useState("");
   const [dropoffContactName, setDropoffContactName] = useState("Recipient");
   const [dropoffContactPhone, setDropoffContactPhone] = useState("");
   const [packageType, setPackageType] = useState("Standard Parcel");
@@ -108,17 +135,22 @@ export default function DeliveryReviewScreen({
   const validDropoff = isValidCoordinates(dropoff);
   const good = validPickup && validDropoff;
 
+  const isBicycleTooFar = useMemo(() => {
+    if (!isBicycleTier(vehicle) || distanceKm === null) return false;
+    return distanceKm > MAX_BICYCLE_DISTANCE_KM;
+  }, [vehicle, distanceKm]);
 
+  const numericPrice = useMemo(() => {
+    return Number(String(vehicle.price || "0").replace(/[^0-9.]/g, "")) || 0;
+  }, [vehicle.price]);
 
-
- // Load the authenticated user's real phone number on mount
   useEffect(() => {
     async function loadUserProfile() {
       try {
         const storedPhone = await AsyncStorage.getItem("@codaexpress_user_phone");
         const storedUser = await AsyncStorage.getItem("@codaexpress_user_profile");
-        const tokenPhone = await AsyncStorage.getItem("phone_number"); // Fallback key check
-        
+        const tokenPhone = await AsyncStorage.getItem("phone_number");
+
         if (storedPhone) {
           setPickupContactPhone(storedPhone);
         } else if (tokenPhone) {
@@ -138,10 +170,7 @@ export default function DeliveryReviewScreen({
 
   const center = useMemo<Coordinates>(() => {
     if (validPickup && validDropoff) {
-      return [
-        (pickup[0] + dropoff[0]) / 2,
-        (pickup[1] + dropoff[1]) / 2,
-      ];
+      return [(pickup[0] + dropoff[0]) / 2, (pickup[1] + dropoff[1]) / 2];
     }
     if (validPickup) return pickup;
     if (validDropoff) return dropoff;
@@ -174,7 +203,6 @@ export default function DeliveryReviewScreen({
     };
   }, []);
 
-  // FETCH REAL DRIVING ROUTE
   useEffect(() => {
     if (!good || !MAPBOX_TOKEN) {
       setRouteGeometry(null);
@@ -213,9 +241,24 @@ export default function DeliveryReviewScreen({
         const bestRoute = data.routes[0];
         if (controller.signal.aborted) return;
 
+        const km = bestRoute.distance / 1000;
         setRouteGeometry(bestRoute.geometry);
-        setDistanceKm(bestRoute.distance / 1000);
+        setDistanceKm(km);
         setDurationMin(bestRoute.duration / 60);
+
+        if (isBicycleTier(vehicle) && km > MAX_BICYCLE_DISTANCE_KM) {
+          Alert.alert(
+            "Long Distance Detected",
+            `This trip is ${km.toFixed(1)} km. Bicycles are limited to trips under ${MAX_BICYCLE_DISTANCE_KM} km. Please switch to a Motorcycle or Car.`,
+            [
+              {
+                text: "Switch Vehicle",
+                onPress: () => (onChangeVehicle ? onChangeVehicle() : onBack()),
+              },
+              { text: "OK", style: "cancel" },
+            ]
+          );
+        }
       } catch (error: any) {
         if (controller.signal.aborted) return;
         setRouteError(error?.message || "Unable to calculate route.");
@@ -228,10 +271,25 @@ export default function DeliveryReviewScreen({
 
     fetchRoute();
     return () => controller.abort();
-  }, [good, pickup, dropoff]);
+  }, [good, pickup, dropoff, vehicle]);
 
   const handleConfirm = async () => {
     if (!good || busy || confirmationLocked.current) return;
+
+    if (isBicycleTooFar) {
+      Alert.alert(
+        "Bicycle Unavailable for Long Trips",
+        `This route is ${distanceKm?.toFixed(1)} km. Please select a Motorcycle or Car to dispatch this delivery.`,
+        [
+          {
+            text: "Choose Motorcycle / Car",
+            onPress: () => (onChangeVehicle ? onChangeVehicle() : onBack()),
+          },
+          { text: "Cancel", style: "cancel" },
+        ]
+      );
+      return;
+    }
 
     if (!pickupContactPhone.trim() || !dropoffContactPhone.trim()) {
       Alert.alert("Missing Information", "Please provide phone numbers for both sender and recipient.");
@@ -249,12 +307,14 @@ export default function DeliveryReviewScreen({
         dropoffContactPhone: dropoffContactPhone.trim(),
         packageType: packageType.trim() || "Standard Parcel",
         descriptions: descriptions.trim(),
+        finalPrice: vehicle.price,
+        numericPrice,
+        vehicleId: vehicle.id,
+        vehicleName: vehicle.name,
+        distanceKm,
       });
     } catch (error) {
-      Alert.alert(
-        "Booking failed",
-        "Unable to confirm your delivery. Please try again."
-      );
+      Alert.alert("Booking failed", "Unable to confirm your delivery. Please try again.");
     } finally {
       confirmationLocked.current = false;
       if (mounted.current) setBusy(false);
@@ -264,12 +324,7 @@ export default function DeliveryReviewScreen({
   const handleRecenter = () => {
     if (!cameraRef.current) return;
     if (bounds) {
-      cameraRef.current.fitBounds(
-        bounds.ne,
-        bounds.sw,
-        [120, 60, 340, 60],
-        600
-      );
+      cameraRef.current.fitBounds(bounds.ne, bounds.sw, [120, 60, 340, 60], 600);
     } else {
       cameraRef.current.setCamera({
         centerCoordinate: center,
@@ -281,7 +336,7 @@ export default function DeliveryReviewScreen({
 
   return (
     <View style={styles.root}>
-      {/* 1. MAPBOX MAP FILLING ENTIRE BACKGROUND */}
+      {/* 1. MAPBOX MAP */}
       <View style={styles.mapContainer}>
         {good ? (
           <Mapbox.MapView
@@ -293,27 +348,19 @@ export default function DeliveryReviewScreen({
           >
             <Mapbox.Camera
               ref={cameraRef}
-              defaultSettings={{
-                centerCoordinate: center,
-                zoomLevel: 13,
-              }}
+              defaultSettings={{ centerCoordinate: center, zoomLevel: 13 }}
               bounds={bounds}
             />
 
-            {/* ROUTE LINE */}
             {routeGeometry && (
               <Mapbox.ShapeSource
                 id="review-driving-route"
-                shape={{
-                  type: "Feature",
-                  properties: {},
-                  geometry: routeGeometry,
-                }}
+                shape={{ type: "Feature", properties: {}, geometry: routeGeometry }}
               >
                 <Mapbox.LineLayer
                   id="review-route-outline"
                   style={{
-                    lineColor: "#10B981",
+                    lineColor: isBicycleTooFar ? "#F59E0B" : "#10B981",
                     lineWidth: 6,
                     lineOpacity: 0.9,
                     lineCap: "round",
@@ -323,7 +370,6 @@ export default function DeliveryReviewScreen({
               </Mapbox.ShapeSource>
             )}
 
-            {/* PICKUP MARKER */}
             {validPickup && (
               <Mapbox.MarkerView id="review-pickup" coordinate={pickup}>
                 <View style={styles.markerCircleGreen}>
@@ -332,7 +378,6 @@ export default function DeliveryReviewScreen({
               </Mapbox.MarkerView>
             )}
 
-            {/* DROPOFF MARKER */}
             {validDropoff && (
               <Mapbox.MarkerView id="review-dropoff" coordinate={dropoff}>
                 <View style={styles.markerCircleRed}>
@@ -348,7 +393,7 @@ export default function DeliveryReviewScreen({
         )}
       </View>
 
-      {/* 2. FLOATING HEADER CONTROLS */}
+      {/* 2. FLOATING HEADER */}
       <View style={[styles.floatingHeader, { top: insets.top + 10 }]}>
         <TouchableOpacity style={styles.backButton} onPress={onBack} activeOpacity={0.8}>
           <Ionicons name="arrow-back" size={20} color="#FFFFFF" />
@@ -370,7 +415,7 @@ export default function DeliveryReviewScreen({
         </TouchableOpacity>
       </View>
 
-      {/* 3. WIDER & PREFILLED CONTACT EDIT SHEET */}
+      {/* 3. CONTACT SHEET */}
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={[styles.sheetContainer, { paddingBottom: Math.max(insets.bottom + 10, 16) }]}
@@ -378,7 +423,27 @@ export default function DeliveryReviewScreen({
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 20 }}>
           <View style={styles.handle} />
 
-          {/* ROUTE SUMMARY CARD */}
+          {/* LONG DISTANCE WARNING */}
+          {isBicycleTooFar && (
+            <TouchableOpacity
+              onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
+              style={styles.distanceWarningBanner}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="warning" size={18} color="#F59E0B" />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.warningTitle}>
+                  Route is {distanceKm?.toFixed(1)} km — Too far for Bicycle
+                </Text>
+                <Text style={styles.warningSub}>
+                  Tap here to switch to Motorcycle or Car (max {MAX_BICYCLE_DISTANCE_KM} km).
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color="#F59E0B" />
+            </TouchableOpacity>
+          )}
+
+          {/* ROUTE CARD */}
           <View style={styles.routeCard}>
             <View style={styles.routeRow}>
               <View style={styles.dotGreen} />
@@ -400,7 +465,7 @@ export default function DeliveryReviewScreen({
             </View>
           </View>
 
-          {/* WIDER CONTACT & PACKAGE EDIT FIELDS */}
+          {/* INPUT FIELDS */}
           <View style={styles.inputSection}>
             <Text style={styles.sectionTitle}>Sender & Recipient Contacts (Editable)</Text>
 
@@ -442,25 +507,39 @@ export default function DeliveryReviewScreen({
 
           {/* VEHICLE + CONFIRM ROW */}
           <View style={styles.actionRow}>
-            <TouchableOpacity onPress={onEditLocations} style={styles.vehicleTile} activeOpacity={0.8}>
-              <Ionicons name="bicycle" size={20} color="#E11D48" />
-              <View style={{ marginLeft: 8, flex: 1 }}>
+            <TouchableOpacity
+              onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
+              style={[styles.vehicleTile, isBicycleTooFar && { borderColor: "#F59E0B" }]}
+              activeOpacity={0.8}
+            >
+              <Image
+                source={getVehicleImage(vehicle)}
+                style={styles.vehicleThumb}
+                resizeMode="contain"
+              />
+              <View style={{ marginLeft: 10, flex: 1 }}>
                 <Text style={styles.vehicleName} numberOfLines={1}>{vehicle.name}</Text>
                 <Text style={styles.vehiclePrice}>{vehicle.price}</Text>
               </View>
+              <Ionicons name="swap-horizontal" size={14} color="#64748B" />
             </TouchableOpacity>
 
             <TouchableOpacity
               onPress={handleConfirm}
-              disabled={!good || busy}
+              disabled={!good || busy || isBicycleTooFar}
               activeOpacity={0.85}
-              style={[styles.confirmButton, (!good || busy) && { opacity: 0.5 }]}
+              style={[
+                styles.confirmButton,
+                (!good || busy || isBicycleTooFar) && { opacity: 0.45 },
+              ]}
             >
               {busy ? (
                 <ActivityIndicator color="#FFFFFF" size="small" />
               ) : (
                 <>
-                  <Text style={styles.confirmText}>Dispatch Rider</Text>
+                  <Text style={styles.confirmText}>
+                    {isBicycleTooFar ? "Switch Vehicle" : "Dispatch Rider"}
+                  </Text>
                   <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
                 </>
               )}
@@ -571,7 +650,7 @@ const styles = StyleSheet.create({
     borderColor: "#1E293B",
     paddingHorizontal: 18,
     paddingTop: 10,
-    maxHeight: '72%',
+    maxHeight: "72%",
     elevation: 12,
     zIndex: 10,
   },
@@ -582,6 +661,27 @@ const styles = StyleSheet.create({
     backgroundColor: "#334155",
     alignSelf: "center",
     marginBottom: 12,
+  },
+  distanceWarningBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(245, 158, 11, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(245, 158, 11, 0.45)",
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 12,
+    gap: 10,
+  },
+  warningTitle: {
+    color: "#FBBF24",
+    fontSize: 12,
+    fontWeight: "800",
+  },
+  warningSub: {
+    color: "#FDE68A",
+    fontSize: 11,
+    marginTop: 2,
   },
   routeCard: {
     backgroundColor: "#0F172A",
@@ -669,6 +769,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 12,
     borderRadius: 16,
+  },
+  vehicleThumb: {
+    width: 34,
+    height: 34,
+    borderRadius: 8,
   },
   vehicleName: {
     color: "#FFFFFF",

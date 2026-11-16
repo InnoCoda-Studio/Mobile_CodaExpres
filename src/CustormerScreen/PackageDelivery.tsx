@@ -14,7 +14,7 @@ import RouteSearchScreen, { type Place } from "./RouteSearchScreen";
 import RideOptionsScreen, { type RideOption } from "./RideOptionsScreen";
 import BottomSheet from './components/BottomSheet';
 import DeliveryReviewScreen from "./DeliveryReviewScreen";
-import DeliveryTrackingScreen, { type DeliveryTrackingData } from "./DeliveryTrackingScreen";
+import DeliveryTrackingScreen from "./DeliveryTrackingScreen";
 import { bookDeliveryOrder } from "../api/client";
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
@@ -25,6 +25,12 @@ if (!MAPBOX_TOKEN) {
 } else {
   Mapbox.setAccessToken(MAPBOX_TOKEN);
 }
+
+const parseNairaPrice = (price: string | number | undefined): number => {
+  if (typeof price === "number" && Number.isFinite(price)) return price;
+  const cleaned = String(price || "").replace(/[^0-9.]/g, "");
+  return Number(cleaned) || 0;
+};
 
 const PackageDelivery = () => {
   const insets = useSafeAreaInsets();
@@ -37,7 +43,6 @@ const PackageDelivery = () => {
   const [showRideOptions, setShowRideOptions] = useState(false);
   const [selectedRoute, setSelectedRoute] = useState<{ pickup: Place; dropoff: Place } | null>(null);
 
-  // Neutral initial coordinates until device GPS locks on
   const [userCoords, setUserCoords] = useState<[number, number] | null>(null);
   const [statusText, setStatusText] = useState("Looking for GPS...");
   const [isDark, setIsDark] = useState(true);
@@ -48,9 +53,9 @@ const PackageDelivery = () => {
   const [showTracking, setShowTracking] = useState(false);
 
   const [selectedVehicle, setSelectedVehicle] = useState<RideOption | null>(null);
-  const [trackingData, setTrackingData] = useState<DeliveryTrackingData | null>(null);
 
-  // Dynamic nearby riders positioned relative to the user's live GPS anywhere in the world
+  
+
   const nearbyRiders = useMemo(() => {
     if (!userCoords) return [];
     const [lng, lat] = userCoords;
@@ -60,7 +65,6 @@ const PackageDelivery = () => {
     ];
   }, [userCoords]);
 
-  // Load saved recent drop-off location dynamically on mount
   useEffect(() => {
     AsyncStorage.getItem(RECENT_DROPOFF_KEY)
       .then((saved) => {
@@ -69,7 +73,6 @@ const PackageDelivery = () => {
       .catch((err) => console.log("Recent dropoff read error:", err));
   }, []);
 
-  // INSTANT INTERNATIONAL GPS EFFECT
   useEffect(() => {
     let isMounted = true;
 
@@ -148,11 +151,10 @@ const PackageDelivery = () => {
     };
   }, []);
 
-  // Map UI RideOption to Django VehicleRequirement choices
   const mapVehicleTier = (vehicle: RideOption): 'BICYCLE' | 'MOTORCYCLE' | 'CAR' => {
     const raw = (vehicle.id || vehicle.name || '').toUpperCase();
     if (raw.includes('BICYCLE') || raw.includes('CYCLE')) return 'BICYCLE';
-    if (raw.includes('CAR')) return 'CAR';
+    if (raw.includes('CAR') || raw.includes('VAN')) return 'CAR';
     return 'MOTORCYCLE';
   };
 
@@ -175,29 +177,7 @@ const PackageDelivery = () => {
     );
   }
 
-  // 2. LIVE TRACKING SCREEN
-  if (
-    showTracking &&
-    selectedRoute &&
-    selectedVehicle &&
-    trackingData
-  ) {
-    return (
-      <GestureHandlerRootView style={{ flex: 1 }}>
-        <DeliveryTrackingScreen
-          route={selectedRoute}
-          vehicle={selectedVehicle}
-          tracking={trackingData}
-          onBack={() => {
-            setShowTracking(false);
-            setShowReview(true);
-          }}
-        />
-      </GestureHandlerRootView>
-    );
-  }
-
-  // 3. RIDE OPTIONS SCREEN
+  // 2. RIDE OPTIONS SCREEN
   if (showRideOptions && selectedRoute) {
     return (
       <GestureHandlerRootView style={{ flex: 1 }}>
@@ -217,7 +197,7 @@ const PackageDelivery = () => {
     );
   }
 
-  // 4. DELIVERY REVIEW SCREEN (Books real Order on Django & Transitions to FindingRider)
+  // 3. DELIVERY REVIEW SCREEN (Books real Order on Django & Transitions to FindingRider)
   if (showReview && selectedRoute && selectedVehicle) {
     return (
       <GestureHandlerRootView style={{ flex: 1 }}>
@@ -232,15 +212,18 @@ const PackageDelivery = () => {
             setShowReview(false);
             setShowRouteSearch(true);
           }}
-          onConfirm={async (details?: {
-            pickupContactName?: string;
-            pickupContactPhone?: string;
-            dropoffContactName?: string;
-            dropoffContactPhone?: string;
-            packageType?: string;
-            descriptions?: string;
-          }) => {
+          onConfirm={async (details) => {
             try {
+              const exactFare =
+                details?.numericPrice && details.numericPrice > 0
+                  ? details.numericPrice
+                  : parseNairaPrice(details?.finalPrice || selectedVehicle.price);
+
+              const exactDistanceStr =
+                details?.distanceKm !== null && details?.distanceKm !== undefined
+                  ? `${details.distanceKm.toFixed(1)} km`
+                  : selectedVehicle.distance || "3.5 km";
+
               const createdOrder = await bookDeliveryOrder({
                 pickup_address: selectedRoute.pickup.address || selectedRoute.pickup.name,
                 pickup_contact_name: details?.pickupContactName || "Sender",
@@ -251,8 +234,8 @@ const PackageDelivery = () => {
                 package_type: details?.packageType || "Standard Parcel",
                 descriptions: details?.descriptions || "",
                 required_vehicle: mapVehicleTier(selectedVehicle),
-                distance: selectedVehicle.distance || "3.5 km",
-                estimated_earnings: Number(selectedVehicle.price) || 2600,
+                distance: exactDistanceStr,
+                estimated_earnings: exactFare,
               });
 
               setShowReview(false);
@@ -261,7 +244,12 @@ const PackageDelivery = () => {
                 dropoffPin: createdOrder.dropoff_pin,
                 pickup: selectedRoute.pickup.name,
                 dropoff: selectedRoute.dropoff.name,
-                price: String(createdOrder.dynamic_earnings ?? selectedVehicle.price),
+                pickupCoords: selectedRoute.pickup.coordinates,
+                dropoffCoords: selectedRoute.dropoff.coordinates,
+                distanceKm: details?.distanceKm ?? undefined,
+                vehicleId: selectedVehicle.id,
+                price: `₦${exactFare.toLocaleString("en-NG")}`,
+                numericPrice: exactFare,
                 serviceType: "delivery",
               });
             } catch (error: any) {
@@ -277,7 +265,7 @@ const PackageDelivery = () => {
     );
   }
 
-  // 5. MAIN MAP VIEW & BOTTOM SHEET
+  // 4. MAIN MAP VIEW & BOTTOM SHEET
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <View style={styles.container}>

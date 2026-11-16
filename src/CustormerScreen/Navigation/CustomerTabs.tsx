@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect } from "react";
 import {
   createNativeStackNavigator,
 } from "@react-navigation/native-stack";
@@ -7,30 +7,19 @@ import {
 } from "@react-navigation/bottom-tabs";
 
 import { Ionicons } from "@expo/vector-icons";
-import { View, Text } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-
 // Import Screens
-import CustomerHomeScreen from "../../screens/CustomerHomeScreen";
 import PackageDelivery from "../PackageDelivery";
-import MarketSearchScreen from "../MarketSearchScreen";
-import BuyForMeFlowScreen from "../BuyForMeFlowScreen";
-import FindingRiderScreen from "../FindingRiderScreen";
 import OrdersScreen from "../OrdersScreen";
-// import BuyForMeTrackingScreen from "../BuyForMeTrackingScreen";
-import DeliveryTrackingScreen from "../DeliveryTrackingScreen";
-// import WalletScreen from "../WalletScreen";
 import ProfileScreen from "../ProfileScreen";
+import FindingRiderScreen from "../FindingRiderScreen";
+import DeliveryTrackingScreen from "../DeliveryTrackingScreen";
 
-// Root stack parameter types
-// export type CustomerStackParamList = {
-//   MainTabs: undefined;
-//   PackageDelivery: undefined;
-//   BuyForMe: undefined;
-//   FindingRider: { orderId: string };
-// };
+// Import Currency Initializer
+import { initCurrencyPreference } from "../../utils/currency";
 
+// Root Stack Parameter Types
 export type CustomerStackParamList = {
   MainTabs: undefined;
   PackageDelivery: undefined;
@@ -41,27 +30,32 @@ export type CustomerStackParamList = {
     serviceType?: "delivery" | "shopping";
     pickup?: string;
     dropoff?: string;
+    pickupCoords?: [number, number];
+    dropoffCoords?: [number, number];
+    distanceKm?: number;
+    vehicleId?: string;
+    vehicleType?: string;
     price?: string;
-    dropoffPin?: string; // <-- Added to carry the 4-digit Django PIN
+    numericPrice?: number;
+    dropoffPin?: string;
   };
 
   DeliveryTracking: {
     orderId: string;
     serviceType?: "delivery" | "shopping";
+    dropoffPin?: string;
   };
 };
 
-// Bottom tab parameter types
+// Bottom Tab Parameter Types
 export type CustomerTabParamList = {
   Home: undefined;
   Orders: undefined;
-  Wallet: undefined;
   Profile: undefined;
 };
 
 const Tab = createBottomTabNavigator<CustomerTabParamList>();
 const Stack = createNativeStackNavigator<CustomerStackParamList>();
-
 
 // Bottom Tab Navigator
 function CustomerTabNavigator() {
@@ -74,19 +68,17 @@ function CustomerTabNavigator() {
     <Tab.Navigator
       screenOptions={{
         headerShown: false,
-
         tabBarStyle: {
           backgroundColor: "#090D16",
           borderTopColor: "#1E293B",
+          borderTopWidth: 1,
           height: totalBarHeight,
           paddingBottom: bottomPadding,
           paddingTop: 8,
           elevation: 0,
         },
-
         tabBarActiveTintColor: "#E11D48",
         tabBarInactiveTintColor: "#94A3B8",
-
         tabBarLabelStyle: {
           fontSize: 11,
           fontWeight: "600",
@@ -98,11 +90,7 @@ function CustomerTabNavigator() {
         component={PackageDelivery}
         options={{
           tabBarIcon: ({ color }) => (
-            <Ionicons
-              name="home"
-              size={22}
-              color={color}
-            />
+            <Ionicons name="home" size={22} color={color} />
           ),
         }}
       />
@@ -112,39 +100,17 @@ function CustomerTabNavigator() {
         component={OrdersScreen}
         options={{
           tabBarIcon: ({ color }) => (
-            <Ionicons
-              name="document-text-outline"
-              size={22}
-              color={color}
-            />
+            <Ionicons name="document-text-outline" size={22} color={color} />
           ),
         }}
       />
-
-      {/* <Tab.Screen
-        name="Wallet"
-        component={WalletScreen}
-        options={{
-          tabBarIcon: ({ color }) => (
-            <Ionicons
-              name="wallet-outline"
-              size={22}
-              color={color}
-            />
-          ),
-        }}
-      /> */}
 
       <Tab.Screen
         name="Profile"
         component={ProfileScreen}
         options={{
           tabBarIcon: ({ color }) => (
-            <Ionicons
-              name="person-outline"
-              size={22}
-              color={color}
-            />
+            <Ionicons name="person-outline" size={22} color={color} />
           ),
         }}
       />
@@ -154,6 +120,12 @@ function CustomerTabNavigator() {
 
 // Root Stack Navigator
 export default function CustomerTabs() {
+  useEffect(() => {
+    initCurrencyPreference().catch((err) =>
+      console.log("Global currency init error:", err)
+    );
+  }, []);
+
   return (
     <Stack.Navigator
       screenOptions={{
@@ -163,38 +135,10 @@ export default function CustomerTabs() {
         },
       }}
     >
-      <Stack.Screen
-        name="MainTabs"
-        component={CustomerTabNavigator}
-      />
-
-      <Stack.Screen
-        name="PackageDelivery"
-        component={PackageDelivery}
-      />
-
-      
-
-      {/* <Stack.Screen
-        name="BuyForMe"
-        component={BuyForMeFlowScreen}
-      /> */}
-
-      <Stack.Screen
-        name="FindingRider"
-        component={FindingRiderScreen}
-      />
-
-      {/* <Stack.Screen
-        name="BuyForMeTracking"
-        component={BuyForMeTrackingScreen}
-      /> */}
-
-      <Stack.Screen
-      name="DeliveryTracking"
-      component={DeliveryTrackingScreen}
-    />
-          
+      <Stack.Screen name="MainTabs" component={CustomerTabNavigator} />
+      <Stack.Screen name="PackageDelivery" component={PackageDelivery} />
+      <Stack.Screen name="FindingRider" component={FindingRiderScreen} />
+      <Stack.Screen name="DeliveryTracking" component={DeliveryTrackingScreen} />
     </Stack.Navigator>
   );
 }
