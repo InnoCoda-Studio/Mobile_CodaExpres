@@ -1,16 +1,15 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   View,
   Text,
   TouchableOpacity,
   ScrollView,
   Image,
-  Alert,
   ActivityIndicator,
 } from "react-native";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { updateRiderProfile } from "../api/client"; // Handles PATCH /auth/riders/onboarding/
+import axiosInstance, { updateRiderProfile } from "../api/client";
 
 export type VehicleType = "bicycle" | "motorcycle" | "car";
 
@@ -23,6 +22,24 @@ export default function RiderInfo_2({ onBack, onNext }: RiderInfoProp) {
   const [selectedVehicle, setSelectedVehicle] = useState<VehicleType | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+
+  // Pre-fill previously saved vehicle choice when editing
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await axiosInstance.get("auth/users/me/");
+        const savedType = res.data?.rider_profile?.vehicle_type;
+        if (savedType) {
+          const normalized = savedType.toLowerCase() as VehicleType;
+          if (["bicycle", "motorcycle", "car"].includes(normalized)) {
+            setSelectedVehicle(normalized);
+          }
+        }
+      } catch (e) {
+        console.log("Could not pre-fill vehicle choice:", e);
+      }
+    })();
+  }, []);
 
   const vehicles = [
     {
@@ -58,15 +75,22 @@ export default function RiderInfo_2({ onBack, onNext }: RiderInfoProp) {
     setIsSubmitting(true);
 
     try {
-      // Send vehicle choice to Django API
-      await updateRiderProfile({ vehicle_type: selectedVehicle });
-      
-      // Proceed to next onboarding screen
+      // Send UPPERCASE choice to match Django's RiderProfile.VehicleType choices
+      await updateRiderProfile({
+        vehicle_type: selectedVehicle.toUpperCase(),
+      });
+
+      // Keep lowercase for local App.tsx navigation state
       onNext(selectedVehicle);
     } catch (error: any) {
-      console.error("Error saving vehicle selection:", error);
-      const apiMsg = error.response?.data?.message || error.response?.data?.error;
-      setErrorMessage(apiMsg || "Failed to update vehicle selection. Please check your network.");
+      console.error("Error saving vehicle selection:", error.response?.data || error);
+      const apiMsg =
+        error.response?.data?.vehicle_type?.[0] ||
+        error.response?.data?.message ||
+        error.response?.data?.error;
+      setErrorMessage(
+        apiMsg || "Failed to update vehicle selection. Please check your network."
+      );
     } finally {
       setIsSubmitting(false);
     }

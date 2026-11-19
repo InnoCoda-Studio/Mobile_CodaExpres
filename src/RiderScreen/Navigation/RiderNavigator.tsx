@@ -1,6 +1,8 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import NetInfo from "@react-native-community/netinfo";
 
 // Import Rider screens
 import RiderHomeScreen from "../RiderHomeScreen";
@@ -29,7 +31,15 @@ export default function RiderNavigator({
   const [activeOrderData, setActiveOrderData] = useState<any>(null);
   const [isConnected, setIsConnected] = useState(true);
 
-  // Handle incoming order acceptance and navigation
+  useEffect(() => {
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      const online = Boolean(state.isConnected && state.isInternetReachable !== false);
+      setIsConnected(online);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
   const handleAcceptOrder = (orderPayload?: any) => {
     const payload = orderPayload || {
       id: "CDX-94821",
@@ -37,8 +47,8 @@ export default function RiderNavigator({
       dropoff: "Royal Garden Estate, Ajah",
       distance: "4.2 km",
       estimatedEarnings: "₦2,600",
-      customerName: "Paul O.",
-      customerPhone: "+2348031234567",
+      customerName: "Customer",
+      customerPhone: "+2348000000000",
       packageType: "Documents & Laptop Box",
     };
 
@@ -46,8 +56,20 @@ export default function RiderNavigator({
     setCurrentRoute("active_order");
   };
 
+  const handleLogoutPress = async () => {
+    try {
+      await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
+    } catch (e) {
+      console.error("Failed to clear tokens on logout:", e);
+    }
+    onLogout();
+  };
+
   return (
-    <View className="flex-1 bg-[#06090F]">
+    <View
+      className="flex-1 bg-[#06090F]"
+      style={{ paddingTop: insets.top }}
+    >
       {/* GLOBAL OFFLINE NOTICE BANNER */}
       <OfflineNotice isConnected={isConnected} />
 
@@ -88,7 +110,7 @@ export default function RiderNavigator({
           <RiderProfileScreen
             onBack={() => setCurrentRoute("home")}
             onSwitchToCustomer={onSwitchToCustomer}
-            onLogout={onLogout}
+            onLogout={handleLogoutPress}
           />
         )}
       </View>

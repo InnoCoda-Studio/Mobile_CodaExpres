@@ -119,13 +119,52 @@ export default function ReviewApplication({
     })();
   }, []);
 
+  // const handleSubmitApplication = async () => {
+  //   setErrorMessage("");
+  //   setIsSubmitting(true);
+
+  //   try {
+  //     // 1. Submit final onboarding flag to DRF backend
+  //     await axiosInstance.patch("/auth/riders/onboarding/", {
+  //       verification_status: "UNDER_REVIEW",
+  //       is_onboarding_completed: true,
+  //     });
+
+  //     // 2. Clear local draft storage on successful submission
+  //     await AsyncStorage.multiRemove([
+  //       "draft_nin",
+  //       "draft_car_plate",
+  //       "draft_car_make",
+  //       "draft_car_model",
+  //       "draft_car_photo",
+  //       "draft_car_license",
+  //       "draft_emergency_phone",
+  //       "draft_bank_name",
+  //       "draft_account_number",
+  //       "draft_account_name",
+  //     ]);
+
+  //     // 3. Transition to the Under Review screen
+  //     onSubmitSuccess();
+  //   } catch (error: any) {
+  //     console.error("Submission error:", error);
+  //     const apiMsg =
+  //       error.response?.data?.error ||
+  //       error.response?.data?.detail ||
+  //       "Failed to submit application. Please check your connection.";
+  //     setErrorMessage(apiMsg);
+  //   } finally {
+  //     setIsSubmitting(false);
+  //   }
+  // };
+
   const handleSubmitApplication = async () => {
     setErrorMessage("");
     setIsSubmitting(true);
 
     try {
-      // 1. Submit final onboarding flag to DRF backend
-      await axiosInstance.patch("/auth/riders/onboarding/", {
+      // 1. Submit final onboarding flag to DRF backend (Removed leading slash so /api/ is preserved)
+      await axiosInstance.patch("auth/riders/onboarding/", {
         verification_status: "UNDER_REVIEW",
         is_onboarding_completed: true,
       });
@@ -157,7 +196,7 @@ export default function ReviewApplication({
       setIsSubmitting(false);
     }
   };
-
+  
   return (
     <SafeAreaView className="flex-1 bg-[#F8FCFE]">
       <ScrollView

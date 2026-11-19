@@ -14,7 +14,7 @@ import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as ImagePicker from "expo-image-picker";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import axiosInstance from "../api/client"; // Adjust path to your axios instance
+import axiosInstance from "../api/client";
 
 interface MotorcycleSectionProps {
   onBack: () => void;
@@ -35,27 +35,34 @@ export default function MotorcycleSection({
   const [model, setModel] = useState("Select model");
   const [year, setYear] = useState("Select year");
   const [colour, setColour] = useState("Select colour");
-  
+
   const [vehiclePhotoUri, setVehiclePhotoUri] = useState("");
   const [riderCardUri, setRiderCardUri] = useState("");
 
-  // Track which dropdown is currently open ('make' | 'model' | 'year' | 'colour' | null)
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
-
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
-  // Load saved drafts on mount
   useEffect(() => {
     (async () => {
       try {
-        const savedPlate = await AsyncStorage.getItem("draft_plate");
-        const savedMake = await AsyncStorage.getItem("draft_make");
-        const savedModel = await AsyncStorage.getItem("draft_model");
-        const savedYear = await AsyncStorage.getItem("draft_year");
-        const savedColour = await AsyncStorage.getItem("draft_colour");
-        const savedPhoto = await AsyncStorage.getItem("draft_vehicle_photo");
-        const savedCard = await AsyncStorage.getItem("draft_rider_card");
+        const [
+          savedPlate,
+          savedMake,
+          savedModel,
+          savedYear,
+          savedColour,
+          savedPhoto,
+          savedCard,
+        ] = await Promise.all([
+          AsyncStorage.getItem("draft_plate"),
+          AsyncStorage.getItem("draft_make"),
+          AsyncStorage.getItem("draft_model"),
+          AsyncStorage.getItem("draft_year"),
+          AsyncStorage.getItem("draft_colour"),
+          AsyncStorage.getItem("draft_vehicle_photo"),
+          AsyncStorage.getItem("draft_rider_card"),
+        ]);
 
         if (savedPlate) setPlateNumber(savedPlate);
         if (savedMake) setMake(savedMake);
@@ -64,8 +71,21 @@ export default function MotorcycleSection({
         if (savedColour) setColour(savedColour);
         if (savedPhoto) setVehiclePhotoUri(savedPhoto);
         if (savedCard) setRiderCardUri(savedCard);
+
+        // Pre-fill from backend if editing an existing rider profile
+        const res = await axiosInstance.get("auth/users/me/");
+        const profile = res.data?.rider_profile;
+        if (profile) {
+          if (!savedPlate && profile.plate_number) setPlateNumber(profile.plate_number);
+          if (!savedMake && profile.vehicle_make) setMake(profile.vehicle_make);
+          if (!savedModel && profile.vehicle_model) setModel(profile.vehicle_model);
+          if (!savedYear && profile.vehicle_year) setYear(profile.vehicle_year);
+          if (!savedColour && profile.vehicle_color) setColour(profile.vehicle_color);
+          if (!savedPhoto && profile.vehicle_photo) setVehiclePhotoUri(profile.vehicle_photo);
+          if (!savedCard && profile.riders_card) setRiderCardUri(profile.riders_card);
+        }
       } catch (e) {
-        console.error("Failed to load motorcycle drafts", e);
+        console.error("Failed to load motorcycle drafts or profile", e);
       }
     })();
   }, []);
@@ -76,16 +96,26 @@ export default function MotorcycleSection({
     AsyncStorage.setItem("draft_plate", formatted).catch(() => {});
   };
 
-  // Select value and close dropdown
   const handleSelect = (field: string, value: string) => {
-    if (field === "make") { setMake(value); AsyncStorage.setItem("draft_make", value); }
-    if (field === "model") { setModel(value); AsyncStorage.setItem("draft_model", value); }
-    if (field === "year") { setYear(value); AsyncStorage.setItem("draft_year", value); }
-    if (field === "colour") { setColour(value); AsyncStorage.setItem("draft_colour", value); }
+    if (field === "make") {
+      setMake(value);
+      AsyncStorage.setItem("draft_make", value).catch(() => {});
+    }
+    if (field === "model") {
+      setModel(value);
+      AsyncStorage.setItem("draft_model", value).catch(() => {});
+    }
+    if (field === "year") {
+      setYear(value);
+      AsyncStorage.setItem("draft_year", value).catch(() => {});
+    }
+    if (field === "colour") {
+      setColour(value);
+      AsyncStorage.setItem("draft_colour", value).catch(() => {});
+    }
     setOpenDropdown(null);
   };
 
-  // Image Picker for Vehicle Photo & Rider ID
   const pickImage = async (type: "vehicle" | "card") => {
     try {
       let { status, canAskAgain } = await ImagePicker.getCameraPermissionsAsync();
@@ -113,9 +143,12 @@ export default function MotorcycleSection({
       }
 
       const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
+        mediaTypes: ["images"],
         allowsEditing: false,
-        quality: 0.6,
+        quality: 0.4,
+        maxWidth: 800,
+        maxHeight: 800,
+        skipProcessing: true,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
@@ -134,13 +167,17 @@ export default function MotorcycleSection({
     }
   };
 
-  // Submit Data to Django Backend
   const handleContinue = async () => {
     if (!plateNumber.trim()) {
       setErrorMessage("Please enter your vehicle plate number.");
       return;
     }
-    if (make === "Select make" || model === "Select model" || year === "Select year" || colour === "Select colour") {
+    if (
+      make === "Select make" ||
+      model === "Select model" ||
+      year === "Select year" ||
+      colour === "Select colour"
+    ) {
       setErrorMessage("Please complete all motorcycle details.");
       return;
     }
@@ -157,42 +194,40 @@ export default function MotorcycleSection({
     setIsSubmitting(true);
 
     const formData = new FormData();
+    formData.append("vehicle_type", "MOTORCYCLE");
     formData.append("plate_number", plateNumber.trim());
     formData.append("vehicle_make", make);
     formData.append("vehicle_model", model);
     formData.append("vehicle_year", year);
     formData.append("vehicle_color", colour);
 
-    // Append Vehicle Photo
     if (vehiclePhotoUri && !vehiclePhotoUri.startsWith("http")) {
-      const filename = vehiclePhotoUri.split("/").pop();
-      const match = /\.(\w+)$/.exec(filename || "");
-      const type = match ? `image/${match[1]}` : `image/jpeg`;
+      const filename = vehiclePhotoUri.split("/").pop() || "vehicle_photo.jpg";
+      const match = /\.(\w+)$/.exec(filename);
+      const type = match ? `image/${match[1]}` : "image/jpeg";
       formData.append("vehicle_photo", {
         uri: vehiclePhotoUri,
-        name: filename || "vehicle_photo.jpg",
+        name: filename,
         type,
       } as any);
     }
 
-    // Append Rider ID Card
     if (riderCardUri && !riderCardUri.startsWith("http")) {
-      const filename = riderCardUri.split("/").pop();
-      const match = /\.(\w+)$/.exec(filename || "");
-      const type = match ? `image/${match[1]}` : `image/jpeg`;
+      const filename = riderCardUri.split("/").pop() || "riders_card.jpg";
+      const match = /\.(\w+)$/.exec(filename);
+      const type = match ? `image/${match[1]}` : "image/jpeg";
       formData.append("riders_card", {
         uri: riderCardUri,
-        name: filename || "riders_card.jpg",
+        name: filename,
         type,
       } as any);
     }
 
     try {
-      await axiosInstance.patch("/auth/riders/onboarding/", formData, {
+      await axiosInstance.patch("auth/riders/onboarding/", formData, {
         headers: { "Content-Type": "multipart/form-data" },
       });
 
-      // Clear drafts on success
       await AsyncStorage.multiRemove([
         "draft_plate",
         "draft_make",
@@ -205,9 +240,14 @@ export default function MotorcycleSection({
 
       onNext();
     } catch (error: any) {
-      console.error("Motorcycle info error:", error);
-      const apiMsg = error.response?.data?.error || error.response?.data?.detail;
-      setErrorMessage(apiMsg || "Failed to save motorcycle details. Please check your connection.");
+      console.error("Motorcycle info error:", error.response?.data || error);
+      const apiMsg =
+        error.response?.data?.error ||
+        error.response?.data?.detail ||
+        error.response?.data?.plate_number?.[0];
+      setErrorMessage(
+        apiMsg || "Failed to save motorcycle details. Please check your connection."
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -282,7 +322,9 @@ export default function MotorcycleSection({
           </View>
 
           {/* MAKE */}
-          <Text className="text-[13px] font-medium text-[#66829B] mb-1">Make <Text className="text-[#FF4D6D]">*</Text></Text>
+          <Text className="text-[13px] font-medium text-[#66829B] mb-1">
+            Make <Text className="text-[#FF4D6D]">*</Text>
+          </Text>
           <DropdownField
             value={make}
             isOpen={openDropdown === "make"}
@@ -293,7 +335,9 @@ export default function MotorcycleSection({
           )}
 
           {/* MODEL */}
-          <Text className="text-[13px] font-medium text-[#66829B] mb-1 mt-3">Model <Text className="text-[#FF4D6D]">*</Text></Text>
+          <Text className="text-[13px] font-medium text-[#66829B] mb-1 mt-3">
+            Model <Text className="text-[#FF4D6D]">*</Text>
+          </Text>
           <DropdownField
             value={model}
             isOpen={openDropdown === "model"}
@@ -304,7 +348,9 @@ export default function MotorcycleSection({
           )}
 
           {/* YEAR */}
-          <Text className="text-[13px] font-medium text-[#66829B] mb-1 mt-3">Year <Text className="text-[#FF4D6D]">*</Text></Text>
+          <Text className="text-[13px] font-medium text-[#66829B] mb-1 mt-3">
+            Year <Text className="text-[#FF4D6D]">*</Text>
+          </Text>
           <DropdownField
             value={year}
             isOpen={openDropdown === "year"}
@@ -315,7 +361,9 @@ export default function MotorcycleSection({
           )}
 
           {/* COLOUR */}
-          <Text className="text-[13px] font-medium text-[#66829B] mb-1 mt-3">Colour <Text className="text-[#FF4D6D]">*</Text></Text>
+          <Text className="text-[13px] font-medium text-[#66829B] mb-1 mt-3">
+            Colour <Text className="text-[#FF4D6D]">*</Text>
+          </Text>
           <DropdownField
             value={colour}
             isOpen={openDropdown === "colour"}
@@ -335,12 +383,20 @@ export default function MotorcycleSection({
             className="h-[95px] w-full rounded-[7px] border-2 border-dashed border-[#C9E1EB] bg-white items-center justify-center overflow-hidden mb-3"
           >
             {vehiclePhotoUri ? (
-              <Image source={{ uri: vehiclePhotoUri }} className="w-full h-full" resizeMode="cover" />
+              <Image
+                source={{ uri: vehiclePhotoUri }}
+                className="w-full h-full"
+                resizeMode="cover"
+              />
             ) : (
               <View className="items-center">
                 <MaterialCommunityIcons name="camera-outline" size={25} color="#12618A" />
-                <Text className="text-[10px] text-[#001F3F] font-bold mt-1">Tap to take vehicle photo</Text>
-                <Text className="text-[9px] text-[#91A9C1]">Ensure entire bike is visible</Text>
+                <Text className="text-[10px] text-[#001F3F] font-bold mt-1">
+                  Tap to take vehicle photo
+                </Text>
+                <Text className="text-[9px] text-[#91A9C1]">
+                  Ensure entire bike is visible
+                </Text>
               </View>
             )}
           </TouchableOpacity>
@@ -355,12 +411,24 @@ export default function MotorcycleSection({
             className="h-[95px] w-full rounded-[7px] border-2 border-dashed border-[#C9E1EB] bg-white items-center justify-center overflow-hidden"
           >
             {riderCardUri ? (
-              <Image source={{ uri: riderCardUri }} className="w-full h-full" resizeMode="cover" />
+              <Image
+                source={{ uri: riderCardUri }}
+                className="w-full h-full"
+                resizeMode="cover"
+              />
             ) : (
               <View className="items-center">
-                <MaterialCommunityIcons name="card-account-details-outline" size={25} color="#00C2D1" />
-                <Text className="text-[10px] text-[#001F3F] font-bold mt-1">Tap to snap Rider ID</Text>
-                <Text className="text-[9px] text-[#91A9C1]">Company or association card</Text>
+                <MaterialCommunityIcons
+                  name="card-account-details-outline"
+                  size={25}
+                  color="#00C2D1"
+                />
+                <Text className="text-[10px] text-[#001F3F] font-bold mt-1">
+                  Tap to snap Rider ID
+                </Text>
+                <Text className="text-[9px] text-[#91A9C1]">
+                  Company or association card
+                </Text>
               </View>
             )}
           </TouchableOpacity>
@@ -380,7 +448,12 @@ export default function MotorcycleSection({
             ) : (
               <>
                 <Text className="text-white text-[13px] font-bold">Continue</Text>
-                <Ionicons name="arrow-forward" size={17} color="#FFFFFF" style={{ marginLeft: 7 }} />
+                <Ionicons
+                  name="arrow-forward"
+                  size={17}
+                  color="#FFFFFF"
+                  style={{ marginLeft: 7 }}
+                />
               </>
             )}
           </TouchableOpacity>
@@ -403,10 +476,20 @@ function DropdownField({ value, isOpen, onPress }: DropdownFieldProps) {
       onPress={onPress}
       className="h-[42px] w-full rounded-[7px] border border-[#DCEAF2] bg-white flex-row items-center justify-between px-3"
     >
-      <Text className={`text-[13px] ${value.startsWith("Select") ? "text-[#91A9C1]" : "text-[#001F3F] font-semibold"}`}>
+      <Text
+        className={`text-[13px] ${
+          value.startsWith("Select")
+            ? "text-[#91A9C1]"
+            : "text-[#001F3F] font-semibold"
+        }`}
+      >
         {value}
       </Text>
-      <Ionicons name={isOpen ? "chevron-up" : "chevron-down"} size={17} color="#4F7188" />
+      <Ionicons
+        name={isOpen ? "chevron-up" : "chevron-down"}
+        size={17}
+        color="#4F7188"
+      />
     </TouchableOpacity>
   );
 }

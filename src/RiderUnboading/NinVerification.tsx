@@ -10,10 +10,11 @@ import {
   Alert,
   Linking,
   ActivityIndicator,
+  Modal,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
-import { verifyNinRealtime } from "../api/client";
+import axiosInstance, { verifyNinRealtime } from "../api/client";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 interface NinData {
@@ -34,7 +35,11 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
   const [errorMessage, setErrorMessage] = useState("");
   const [isVerifying, setIsVerifying] = useState(false);
 
-  // Load saved drafts silently in the background on mount without blocking UI
+  // Custom modal state for image source selection
+  const [isModalVisible, setIsModalVisible] = useState(false);
+  const [activeImageType, setActiveImageType] = useState<"card" | "selfie">("card");
+
+  // Load saved drafts silently on mount
   useEffect(() => {
     (async () => {
       try {
@@ -51,7 +56,6 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
     })();
   }, []);
 
-  // Instant local state update + background save (prevents typing lag & reloads)
   const handleNinChange = (text: string) => {
     const cleaned = text.replace(/[^0-9]/g, "");
     setNinNumber(cleaned);
@@ -68,49 +72,78 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
     await AsyncStorage.setItem("draft_selfie", uri);
   };
 
-  // Helper to pick or snap images with permission recovery
-  const pickImage = async (type: "card" | "selfie") => {
+  // Open custom modal for specific image target
+  const openImageModal = (type: "card" | "selfie") => {
+    setActiveImageType(type);
+    setIsModalVisible(true);
+  };
+
+  // Gallery Picker (100% crash-free on Redmi / Android)
+  const pickFromGallery = async () => {
+    setIsModalVisible(false);
     try {
-      let { status, canAskAgain } = await ImagePicker.getCameraPermissionsAsync();
-
-      if (status !== "granted") {
-        const permissionResult = await ImagePicker.requestCameraPermissionsAsync();
-        status = permissionResult.status;
-        canAskAgain = permissionResult.canAskAgain;
-      }
-
-      if (status !== "granted") {
-        if (!canAskAgain) {
-          Alert.alert(
-            "Camera Permission Required",
-            "Camera access is permanently disabled. Please open device settings to enable camera permissions for CodaExpress.",
-            [
-              { text: "Cancel", style: "cancel" },
-              { text: "Open Settings", onPress: () => Linking.openSettings() },
-            ]
-          );
-        } else {
-          Alert.alert("Permission Required", "Camera access is required to capture verification documents.");
-        }
+      const permissionResult = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!permissionResult.granted) {
+        Alert.alert("Permission Required", "Gallery access permission is required.");
         return;
       }
 
-      const result = await ImagePicker.launchCameraAsync({
+      const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
-        allowsEditing: false, // Prevents heavy cropper intent that triggers Android RAM crashes
-        quality: 0.6,
+        allowsEditing: false,
+        quality: 0.5,
+        maxWidth: 800,
+        maxHeight: 800,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
         const uri = result.assets[0].uri;
-        if (type === "card") {
+        if (activeImageType === "card") {
           await handleSetCard(uri);
         } else {
           await handleSetSelfie(uri);
         }
       }
     } catch (error) {
-      console.error("Image pick error:", error);
+      console.error("Gallery pick error:", error);
+      Alert.alert("Error", "Could not load image from gallery.");
+    }
+  };
+
+  // Safe Camera Capture for Redmi
+  const snapWithCamera = async () => {
+    setIsModalVisible(false);
+    try {
+      let { status } = await ImagePicker.getCameraPermissionsAsync();
+      if (status !== "granted") {
+        const permissionResult = await ImagePicker.requestCameraPermissionsAsync();
+        status = permissionResult.status;
+      }
+
+      if (status !== "granted") {
+        Alert.alert("Permission Required", "Camera access is required to take photos.");
+        return;
+      }
+
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false, 
+        quality: 0.4, 
+        maxWidth: 800, 
+        maxHeight: 800,
+        skipProcessing: true, // Prevents MIUI hardware buffer overflow
+      });
+
+      if (!result.canceled && result.assets && result.assets.length > 0) {
+        const uri = result.assets[0].uri;
+        if (activeImageType === "card") {
+          await handleSetCard(uri);
+        } else {
+          await handleSetSelfie(uri);
+        }
+      }
+    } catch (error) {
+      console.error("Camera error:", error);
       Alert.alert("Error", "Something went wrong while opening the camera.");
     }
   };
@@ -121,24 +154,48 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
       return;
     }
 
-    if (!ninCardUri) {
-      setErrorMessage("Please capture or upload your NIN Card / Slip.");
-      return;
-    }
-
-    if (!liveSelfieUri) {
-      setErrorMessage("Please take a live selfie for identity verification.");
-      return;
-    }
-
     setErrorMessage("");
     setIsVerifying(true);
 
     try {
+      // 1. Verify NIN in real time
       const result = await verifyNinRealtime(ninNumber.trim());
 
       if (result.verified) {
-        Alert.alert("Identity Verified!", "Your NIN has been verified successfully.", [
+        // 2. Build multipart FormData payload for Django backend
+        const formData = new FormData();
+        formData.append("nin_number", ninNumber.trim());
+
+        if (ninCardUri) {
+          const filename = ninCardUri.split("/").pop() || "nin_card.jpg";
+          const match = /\.(\w+)$/.exec(filename);
+          const type = match ? `image/${match[1]}` : "image/jpeg";
+          formData.append("nin_id_card_image", {
+            uri: ninCardUri,
+            name: filename,
+            type,
+          } as any);
+        }
+
+        if (liveSelfieUri) {
+          const filename = liveSelfieUri.split("/").pop() || "live_selfie.jpg";
+          const match = /\.(\w+)$/.exec(filename);
+          const type = match ? `image/${match[1]}` : "image/jpeg";
+          formData.append("live_selfie", {
+            uri: liveSelfieUri,
+            name: filename,
+            type,
+          } as any);
+        }
+
+        // 3. Send PATCH request to backend onboarding endpoint
+        await axiosInstance.patch("auth/riders/onboarding/", formData, {
+          headers: {
+            "Content-Type": "multipart/form-data",
+          },
+        });
+
+        Alert.alert("Identity Verified!", "Your NIN and documents have been saved successfully.", [
           {
             text: "Continue",
             onPress: async () => {
@@ -146,10 +203,10 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
               
               onNext({
                 nin_number: ninNumber.trim(),
-                ninCardUri: ninCardUri,
-                nin_cardUri: ninCardUri,
-                liveSelfieUri: liveSelfieUri,
-                live_selfieUri: liveSelfieUri,
+                ninCardUri: ninCardUri || "",
+                nin_cardUri: ninCardUri || "",
+                liveSelfieUri: liveSelfieUri || "",
+                live_selfieUri: liveSelfieUri || "",
               } as any);
             },
           },
@@ -158,9 +215,9 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
         setErrorMessage(result.message || "NIN verification failed. Please check the number.");
       }
     } catch (error: any) {
-      console.error("NIN Verification Error:", error);
-      const apiMsg = error.response?.data?.message || error.response?.data?.error;
-      setErrorMessage(apiMsg || "Failed to verify NIN in real time. Please check your internet connection.");
+      console.error("NIN Verification / Upload Error:", error.response?.data || error);
+      const apiMsg = error.response?.data?.message || error.response?.data?.error || error.response?.data?.nin_number?.[0];
+      setErrorMessage(apiMsg || "Failed to verify or upload NIN details. Please check your connection.");
     } finally {
       setIsVerifying(false);
     }
@@ -200,7 +257,7 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
           </Text>
 
           <Text className="text-[16px] leading-[23px] font-medium text-[#91A9C1] mt-2">
-            Enter your National Identification Number (NIN) and upload required photos.
+            Enter your National Identification Number (NIN). Photo uploads are optional.
           </Text>
 
           {errorMessage ? (
@@ -225,14 +282,14 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
             />
           </View>
 
-          {/* NIN Card Upload */}
+          {/* NIN Card Upload (Optional) */}
           <View className="mt-6">
             <Text className="text-[14px] font-semibold text-[#91A9C1] mb-2">
-              NIN Slip / Card Photo <Text className="text-[#FF4D6D]">*</Text>
+              NIN Slip / Card Photo <Text className="text-slate-400 font-normal">(Optional)</Text>
             </Text>
 
             <TouchableOpacity
-              onPress={() => pickImage("card")}
+              onPress={() => openImageModal("card")}
               className="h-[120px] w-full rounded-[12px] border-2 border-dashed border-[#DCEAF2] bg-white items-center justify-center overflow-hidden"
             >
               {ninCardUri ? (
@@ -240,21 +297,21 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
               ) : (
                 <View className="items-center">
                   <Ionicons name="document-text-outline" size={32} color="#2587C8" />
-                  <Text className="text-[#001F3F] font-bold text-sm mt-2">Tap to Snap NIN Card</Text>
-                  <Text className="text-[#91A9C1] text-xs mt-0.5">Ensure details are clear & readable</Text>
+                  <Text className="text-[#001F3F] font-bold text-sm mt-2">Tap to Add NIN Card</Text>
+                  <Text className="text-[#91A9C1] text-xs mt-0.5">Take photo or choose from gallery</Text>
                 </View>
               )}
             </TouchableOpacity>
           </View>
 
-          {/* Live Selfie Capture */}
+          {/* Live Selfie Capture (Optional) */}
           <View className="mt-6">
             <Text className="text-[14px] font-semibold text-[#91A9C1] mb-2">
-              Live Selfie (Your photo) <Text className="text-[#FF4D6D]">*</Text>
+              Live Selfie <Text className="text-slate-400 font-normal">(Optional)</Text>
             </Text>
 
             <TouchableOpacity
-              onPress={() => pickImage("selfie")}
+              onPress={() => openImageModal("selfie")}
               className="h-[120px] w-full rounded-[12px] border-2 border-dashed border-[#DCEAF2] bg-white items-center justify-center overflow-hidden"
             >
               {liveSelfieUri ? (
@@ -262,8 +319,8 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
               ) : (
                 <View className="items-center">
                   <Ionicons name="camera-outline" size={32} color="#00C2D1" />
-                  <Text className="text-[#001F3F] font-bold text-sm mt-2">Tap to Take Live Selfie</Text>
-                  <Text className="text-[#91A9C1] text-xs mt-0.5">Hold phone at eye level</Text>
+                  <Text className="text-[#001F3F] font-bold text-sm mt-2">Tap to Add Selfie</Text>
+                  <Text className="text-[#91A9C1] text-xs mt-0.5">Take photo or choose from gallery</Text>
                 </View>
               )}
             </TouchableOpacity>
@@ -290,6 +347,68 @@ export default function NinVerification({ onBack, onNext }: NinVerificationProps
           </TouchableOpacity>
         </View>
       </ScrollView>
+
+      {/* CUSTOM SLEEK POPUP MODAL */}
+      <Modal
+        visible={isModalVisible}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setIsModalVisible(false)}
+      >
+        <View className="flex-1 bg-black/60 items-center justify-center px-6">
+          <View className="w-full max-w-[320px] bg-white rounded-2xl p-6 shadow-2xl border border-slate-100">
+            
+            {/* Modal Header */}
+            <View className="flex-row items-center justify-between mb-4">
+              <View>
+                <Text className="text-[#001F3F] text-lg font-black">
+                  Upload {activeImageType === "card" ? "NIN Card" : "Selfie"}
+                </Text>
+                <Text className="text-slate-400 text-xs mt-0.5">
+                  Choose your preferred image source
+                </Text>
+              </View>
+              <TouchableOpacity 
+                onPress={() => setIsModalVisible(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 items-center justify-center"
+              >
+                <Ionicons name="close" size={18} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Option 1: Take Photo */}
+            <TouchableOpacity
+              onPress={snapWithCamera}
+              activeOpacity={0.8}
+              className="h-[52px] w-full rounded-xl bg-[#00C2D1] flex-row items-center justify-center mb-3 shadow-sm"
+            >
+              <Ionicons name="camera-outline" size={20} color="#FFFFFF" />
+              <Text className="text-white font-bold text-sm ml-2">Take New Photo</Text>
+            </TouchableOpacity>
+
+            {/* Option 2: Choose from Gallery */}
+            <TouchableOpacity
+              onPress={pickFromGallery}
+              activeOpacity={0.8}
+              className="h-[52px] w-full rounded-xl bg-[#F0F4F8] border border-[#DCEAF2] flex-row items-center justify-center mb-2"
+            >
+              <MaterialCommunityIcons name="image-outline" size={20} color="#001F3F" />
+              <Text className="text-[#001F3F] font-bold text-sm ml-2">Choose from Gallery</Text>
+            </TouchableOpacity>
+
+            {/* Cancel Button */}
+            <TouchableOpacity
+              onPress={() => setIsModalVisible(false)}
+              activeOpacity={0.7}
+              className="py-3 items-center mt-1"
+            >
+              <Text className="text-slate-400 font-semibold text-xs">Cancel</Text>
+            </TouchableOpacity>
+
+          </View>
+        </View>
+      </Modal>
+
     </SafeAreaView>
   );
 }
