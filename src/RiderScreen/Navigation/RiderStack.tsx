@@ -3,12 +3,36 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import RiderTabs from "./RiderTabs";
 import ActiveOrderTrackerScreen from "../ActiveOrderTrackerScreen";
 
-const Stack = createNativeStackNavigator();
+export type RiderStackParamList = {
+  RiderTabsMain: undefined;
+  ActiveOrderTracker: {
+    order?: any;
+  };
+};
 
-export default function RiderStack() {
+interface RiderStackProps {
+  onSwitchToCustomer?: () => void;
+  onLogout?: () => void;
+}
+
+const Stack = createNativeStackNavigator<RiderStackParamList>();
+
+export default function RiderStack({
+  onSwitchToCustomer,
+  onLogout,
+}: RiderStackProps) {
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
-      <Stack.Screen name="RiderTabsMain" component={RiderTabs} />
+      <Stack.Screen name="RiderTabsMain">
+        {(stackProps) => (
+          <RiderTabs
+            {...stackProps}
+            onSwitchToCustomer={onSwitchToCustomer}
+            onLogout={onLogout}
+          />
+        )}
+      </Stack.Screen>
+
       <Stack.Screen
         name="ActiveOrderTracker"
         component={ActiveOrderTrackerScreen}

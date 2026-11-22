@@ -15,9 +15,19 @@ export type RiderTabParamList = {
   RiderProfile: undefined;
 };
 
+interface RiderTabsProps {
+  navigation?: any;
+  onSwitchToCustomer?: () => void;
+  onLogout?: () => void;
+}
+
 const Tab = createBottomTabNavigator<RiderTabParamList>();
 
-export default function RiderTabs({ navigation }: any) {
+export default function RiderTabs({
+  navigation,
+  onSwitchToCustomer,
+  onLogout,
+}: RiderTabsProps) {
   const insets = useSafeAreaInsets();
 
   return (
@@ -52,14 +62,16 @@ export default function RiderTabs({ navigation }: any) {
         {(props) => (
           <RiderHomeScreen
             {...props}
-            onTopUp={() => navigation.navigate("RiderWallet")}
+            onTopUp={() => props.navigation.navigate("RiderWallet")}
             onNavigateTab={(tab) => {
-              if (tab === "profile") navigation.navigate("RiderProfile");
-              if (tab === "history") navigation.navigate("RiderOrders");
-              if (tab === "wallet") navigation.navigate("RiderWallet");
+              if (tab === "profile") props.navigation.navigate("RiderProfile");
+              if (tab === "history") props.navigation.navigate("RiderOrders");
+              if (tab === "wallet") props.navigation.navigate("RiderWallet");
             }}
             onSimulateIncomingOrder={(orderPayload) => {
-              navigation.navigate("ActiveOrderTracker", { order: orderPayload });
+              (navigation || props.navigation).navigate("ActiveOrderTracker", {
+                order: orderPayload,
+              });
             }}
           />
         )}
@@ -75,6 +87,7 @@ export default function RiderTabs({ navigation }: any) {
           ),
         }}
       />
+
       <Tab.Screen
         name="RiderWallet"
         component={RiderWalletScreen}
@@ -85,16 +98,26 @@ export default function RiderTabs({ navigation }: any) {
           ),
         }}
       />
+
       <Tab.Screen
         name="RiderProfile"
-        component={RiderProfileScreen}
         options={{
           title: "Account",
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="person" size={size} color={color} />
           ),
         }}
-      />
+      >
+        {(props) => (
+          <RiderProfileScreen
+            {...props}
+            onBack={() => props.navigation.navigate("RiderHome")}
+            onWallet={() => props.navigation.navigate("RiderWallet")}
+            onSwitchToCustomer={onSwitchToCustomer}
+            onLogout={onLogout}
+          />
+        )}
+      </Tab.Screen>
     </Tab.Navigator>
   );
 }

@@ -103,77 +103,7 @@ export default function App() {
   const [resetEmail, setResetEmail] = useState('');
   const [resetOtpCode, setResetOtpCode] = useState('');
 
-  // const restoreSession = useCallback(async (fallbackRole?: string) => {
-  //   setIsBootstrapping(true);
-  //   try {
-  //     const token = await AsyncStorage.getItem('access_token');
-  //     if (!token) {
-  //       setCurrentScreen('welcome');
-  //       return;
-  //     }
-
-  //     const res = await axiosInstance.get('auth/users/me/');
-  //     const user = res.data;
-
-  //     if (user?.phone_number) {
-  //       setPhoneNumber(user.phone_number);
-  //     }
-
-  //     updateRiderData({
-  //       firstName: user?.first_name || '',
-  //       lastName: user?.last_name || '',
-  //       email: user?.email || '',
-  //       phone_number: user?.phone_number || '',
-  //       residential_address: user?.rider_profile?.residential_address || '',
-  //       nin_number: user?.rider_profile?.nin_number || '',
-  //       vehicle_type: user?.rider_profile?.vehicle_type || 'BICYCLE',
-  //       plate_number: user?.rider_profile?.plate_number || '',
-  //       vehicle_make: user?.rider_profile?.vehicle_make || '',
-  //       vehicle_model: user?.rider_profile?.vehicle_model || '',
-  //       vehicle_year: user?.rider_profile?.vehicle_year || '',
-  //       vehicle_color: user?.rider_profile?.vehicle_color || '',
-  //       emergency_full_name: user?.rider_profile?.emergency_full_name || '',
-  //       emergency_phone_number: user?.rider_profile?.emergency_phone_number || '',
-  //       emergency_relationship: user?.rider_profile?.emergency_relationship || '',
-  //       bank_name: user?.rider_profile?.bank_name || '',
-  //       account_number: user?.rider_profile?.account_number || '',
-  //       account_name: user?.rider_profile?.account_name || '',
-  //     });
-
-  //     const role = (user?.role || fallbackRole || 'CUSTOMER').toUpperCase();
-
-  //     if (role === 'RIDER') {
-  //       const status = user?.rider_profile?.verification_status;
-  //       if (status === 'APPROVED') {
-  //         setCurrentScreen('RiderStack');
-  //       } else if (status === 'UNDER_REVIEW') {
-  //         setCurrentScreen('UnderReview');
-  //       } else {
-  //         setCurrentScreen('RiderScreen1');
-  //       }
-  //     } else {
-  //       setCurrentScreen('customerHome');
-  //     }
-  //   } catch (error: any) {
-  //     const statusCode = error?.response?.status;
-  //     if (statusCode === 401) {
-  //       await AsyncStorage.multiRemove(['access_token', 'refresh_token']);
-  //       setCurrentScreen('welcome');
-  //     } else {
-  //       // Offline / transient network fallback
-  //       const token = await AsyncStorage.getItem('access_token');
-  //       if (token) {
-  //         const normalized = (fallbackRole || '').toUpperCase();
-  //         setCurrentScreen(normalized === 'RIDER' ? 'RiderStack' : 'customerHome');
-  //       } else {
-  //         setCurrentScreen('welcome');
-  //       }
-  //     }
-  //   } finally {
-  //     setIsBootstrapping(false);
-  //   }
-  // }, []);
-const restoreSession = useCallback(async (fallbackRole?: string) => {
+  const restoreSession = useCallback(async (fallbackRole?: string) => {
     setIsBootstrapping(true);
     try {
       const token = await AsyncStorage.getItem('access_token');
@@ -236,7 +166,100 @@ const restoreSession = useCallback(async (fallbackRole?: string) => {
       setIsBootstrapping(false);
     }
   }, []);
+
+  const handleLogout = useCallback(async () => {
+  try {
+    await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
+  } catch (err) {
+    console.log("Logout cleanup error:", err);
+  }
+
+  setPhoneNumber("");
+  setRiderData({
+    firstName: "",
+    lastName: "",
+    phone_number: "",
+    email: "",
+    residential_address: "",
+    nin_number: "",
+    nin_cardUri: "",
+    live_selfieUri: "",
+    vehicle_type: "BICYCLE",
+    plate_number: "",
+    vehicle_make: "",
+    vehicle_model: "",
+    vehicle_year: "",
+    vehicle_color: "",
+    emergency_full_name: "",
+    emergency_phone_number: "",
+    emergency_relationship: "",
+    bank_name: "",
+    account_number: "",
+    account_name: "",
+  });
+  setCurrentScreen("welcome");
+}, []);
   
+const handleSwitchToCustomer = useCallback(() => {
+  setCurrentScreen("customerHome");
+}, []);
+
+const handleSwitchToRider = useCallback(async () => {
+  try {
+    const res = await axiosInstance.get("auth/users/me/");
+    const user = res.data || {};
+    const rp = user.rider_profile || {};
+
+    if (user?.phone_number) {
+      setPhoneNumber(user.phone_number);
+    }
+
+    updateRiderData({
+      firstName: user?.first_name || riderData.firstName || "",
+      lastName: user?.last_name || riderData.lastName || "",
+      email: user?.email || riderData.email || "",
+      phone_number: user?.phone_number || phoneNumber || riderData.phone_number || "",
+      residential_address: rp.residential_address || "",
+      nin_number: rp.nin_number || "",
+      vehicle_type: rp.vehicle_type || "BICYCLE",
+      plate_number: rp.plate_number || "",
+      vehicle_make: rp.vehicle_make || "",
+      vehicle_model: rp.vehicle_model || "",
+      vehicle_year: rp.vehicle_year || "",
+      vehicle_color: rp.vehicle_color || "",
+      emergency_full_name: rp.emergency_full_name || "",
+      emergency_phone_number: rp.emergency_phone_number || "",
+      emergency_relationship: rp.emergency_relationship || "",
+      bank_name: rp.bank_name || "",
+      account_number: rp.account_number || "",
+      account_name: rp.account_name || "",
+    });
+
+    const hasExistingRiderData = Boolean(
+      (user?.role || "").toUpperCase() === "RIDER" ||
+        rp?.id ||
+        rp?.nin_number ||
+        rp?.vehicle_type ||
+        rp?.plate_number ||
+        rp?.bank_name ||
+        riderData.nin_number ||
+        riderData.plate_number ||
+        riderData.bank_name
+    );
+
+    if (hasExistingRiderData) {
+      setCurrentScreen("RiderStack");
+    } else {
+      setCurrentScreen("onRiderInfo_1");
+    }
+  } catch (error) {
+    const hasLocalRiderData = Boolean(
+      riderData.nin_number || riderData.plate_number || riderData.bank_name
+    );
+    setCurrentScreen(hasLocalRiderData ? "RiderStack" : "onRiderInfo_1");
+  }
+}, [phoneNumber, riderData]);
+
   useEffect(() => {
     restoreSession();
   }, [restoreSession]);
@@ -377,8 +400,19 @@ const restoreSession = useCallback(async (fallbackRole?: string) => {
           />
         )}
 
+        {/* CUSTOMER HOME / TABS
+        {currentScreen === "customerHome" && (
+          
+          <CustomerTabs onLogout={handleLogout} />
+        )} */}
+
         {/* CUSTOMER HOME / TABS */}
-        {currentScreen === "customerHome" && <CustomerTabs />}
+        {currentScreen === "customerHome" && (
+          <CustomerTabs
+            onSwitchToRider={handleSwitchToRider}
+            onLogout={handleLogout}
+          />
+        )}
 
         {/* RIDER HOME */}
         {currentScreen === 'RiderScreen1' && (
@@ -489,11 +523,19 @@ const restoreSession = useCallback(async (fallbackRole?: string) => {
           />
         )}
 
-        {/* RIDER MAIN STACK (TABS + ACTIVE ORDER MODAL) */}
-        {currentScreen === 'RiderStack' && (
-          <RiderStack />
-        )}
+       {/* RIDER MAIN STACK (TABS + ACTIVE ORDER MODAL) */}
+        {/* {currentScreen === 'RiderStack' && (
+          <RiderStack onLogout={handleLogout} />
+        )} */}
 
+        {/* RIDER MAIN STACK (TABS + ACTIVE ORDER MODAL) */}
+        {currentScreen === "RiderStack" && (
+          <RiderStack
+            onSwitchToCustomer={handleSwitchToCustomer}
+            onLogout={handleLogout}
+          />
+        )}
+        
       </NavigationContainer>
     </SafeAreaProvider>
   );

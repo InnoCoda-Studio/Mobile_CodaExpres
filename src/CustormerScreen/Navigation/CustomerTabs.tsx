@@ -55,10 +55,12 @@ export type CustomerTabParamList = {
 };
 
 interface CustomerTabsProps {
+  onSwitchToRider?: () => void;
   onLogout?: () => void;
 }
 
 interface CustomerTabNavigatorProps {
+  onSwitchToRider?: () => void;
   onLogout?: () => void;
 }
 
@@ -66,7 +68,10 @@ const Tab = createBottomTabNavigator<CustomerTabParamList>();
 const Stack = createNativeStackNavigator<CustomerStackParamList>();
 
 // Bottom Tab Navigator
-function CustomerTabNavigator({ onLogout }: CustomerTabNavigatorProps) {
+function CustomerTabNavigator({
+  onSwitchToRider,
+  onLogout,
+}: CustomerTabNavigatorProps) {
   const insets = useSafeAreaInsets();
 
   const bottomPadding = Math.max(insets.bottom, 12);
@@ -124,6 +129,7 @@ function CustomerTabNavigator({ onLogout }: CustomerTabNavigatorProps) {
         {(tabProps) => (
           <ProfileScreen
             {...tabProps}
+            onSwitchToRider={onSwitchToRider}
             onLogout={onLogout}
           />
         )}
@@ -133,7 +139,10 @@ function CustomerTabNavigator({ onLogout }: CustomerTabNavigatorProps) {
 }
 
 // Root Stack Navigator
-export default function CustomerTabs({ onLogout }: CustomerTabsProps) {
+export default function CustomerTabs({
+  onSwitchToRider,
+  onLogout,
+}: CustomerTabsProps) {
   useEffect(() => {
     initCurrencyPreference().catch((err) =>
       console.log("Global currency init error:", err)
@@ -150,7 +159,12 @@ export default function CustomerTabs({ onLogout }: CustomerTabsProps) {
       }}
     >
       <Stack.Screen name="MainTabs">
-        {() => <CustomerTabNavigator onLogout={onLogout} />}
+        {() => (
+          <CustomerTabNavigator
+            onSwitchToRider={onSwitchToRider}
+            onLogout={onLogout}
+          />
+        )}
       </Stack.Screen>
       <Stack.Screen name="PackageDelivery" component={PackageDelivery} />
       <Stack.Screen name="FindingRider" component={FindingRiderScreen} />
