@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import AsyncStorage from "@react-native-async-storage/async-storage"
 import * as ImagePicker from "expo-image-picker";
 import { getActiveCurrency } from "../utils/currency";
 import api from "../api/client";
@@ -222,17 +223,44 @@ export default function ProfileScreen({
     }
   };
 
-  const handleLogout = () => {
-    if (onLogout) {
-      onLogout();
-      return;
-    }
+  // const handleLogout = () => {
+  //   if (onLogout) {
+  //     onLogout();
+  //     return;
+  //   }
 
-    Alert.alert("Log Out", "Are you sure you want to log out?", [
-      { text: "Cancel", style: "cancel" },
-      { text: "Log Out", style: "destructive" },
-    ]);
-  };
+  //   Alert.alert("Log Out", "Are you sure you want to log out?", [
+  //     { text: "Cancel", style: "cancel" },
+  //     { text: "Log Out", style: "destructive" },
+  //   ]);
+  // };
+
+  const handleLogout = () => {
+  Alert.alert("Log Out", "Are you sure you want to log out of CodaExpress?", [
+    { text: "Cancel", style: "cancel" },
+    {
+      text: "Log Out",
+      style: "destructive",
+      onPress: async () => {
+        try {
+          await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
+        } catch (err) {
+          console.log("Failed to clear tokens on logout:", err);
+        }
+
+        setFullName("CodaExpress User");
+        setPhoneNumber("");
+        setEmail("");
+        setAvatarUri(undefined);
+        setIsVerified(false);
+
+        if (onLogout) {
+          onLogout();
+        }
+      },
+    },
+  ]);
+};
 
   const getCurrencySubtitle = () => {
     switch (currentCurrency) {

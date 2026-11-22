@@ -54,11 +54,19 @@ export type CustomerTabParamList = {
   Profile: undefined;
 };
 
+interface CustomerTabsProps {
+  onLogout?: () => void;
+}
+
+interface CustomerTabNavigatorProps {
+  onLogout?: () => void;
+}
+
 const Tab = createBottomTabNavigator<CustomerTabParamList>();
 const Stack = createNativeStackNavigator<CustomerStackParamList>();
 
 // Bottom Tab Navigator
-function CustomerTabNavigator() {
+function CustomerTabNavigator({ onLogout }: CustomerTabNavigatorProps) {
   const insets = useSafeAreaInsets();
 
   const bottomPadding = Math.max(insets.bottom, 12);
@@ -107,19 +115,25 @@ function CustomerTabNavigator() {
 
       <Tab.Screen
         name="Profile"
-        component={ProfileScreen}
         options={{
           tabBarIcon: ({ color }) => (
             <Ionicons name="person-outline" size={22} color={color} />
           ),
         }}
-      />
+      >
+        {(tabProps) => (
+          <ProfileScreen
+            {...tabProps}
+            onLogout={onLogout}
+          />
+        )}
+      </Tab.Screen>
     </Tab.Navigator>
   );
 }
 
 // Root Stack Navigator
-export default function CustomerTabs() {
+export default function CustomerTabs({ onLogout }: CustomerTabsProps) {
   useEffect(() => {
     initCurrencyPreference().catch((err) =>
       console.log("Global currency init error:", err)
@@ -135,7 +149,9 @@ export default function CustomerTabs() {
         },
       }}
     >
-      <Stack.Screen name="MainTabs" component={CustomerTabNavigator} />
+      <Stack.Screen name="MainTabs">
+        {() => <CustomerTabNavigator onLogout={onLogout} />}
+      </Stack.Screen>
       <Stack.Screen name="PackageDelivery" component={PackageDelivery} />
       <Stack.Screen name="FindingRider" component={FindingRiderScreen} />
       <Stack.Screen name="DeliveryTracking" component={DeliveryTrackingScreen} />
