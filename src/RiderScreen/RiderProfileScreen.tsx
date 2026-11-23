@@ -9,10 +9,15 @@ import {
   Switch,
   RefreshControl,
   ActivityIndicator,
+  Modal,
+  TextInput,
+  KeyboardAvoidingView,
+  Platform,
 } from "react-native";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as ImagePicker from "expo-image-picker";
 import axiosInstance from "../api/client";
 
 interface RiderProfileScreenProps {
@@ -33,14 +38,23 @@ interface RiderProfileScreenProps {
   totalTrips?: number;
 }
 
+type VehicleKind = "BICYCLE" | "MOTORCYCLE" | "CAR";
+
 const VEHICLE_META: Record<
-  string,
-  { label: string; icon: "bicycle" | "motorbike" | "car" }
+  VehicleKind,
+  { label: string; shortLabel: string; icon: "bicycle" | "motorbike" | "car" }
 > = {
-  BICYCLE: { label: "Bicycle Dispatch", icon: "bicycle" },
-  MOTORCYCLE: { label: "Motorbike Dispatch", icon: "motorbike" },
-  CAR: { label: "Car Dispatch", icon: "car" },
+  BICYCLE: { label: "Bicycle Dispatch", shortLabel: "Bicycle", icon: "bicycle" },
+  MOTORCYCLE: { label: "Motorbike Dispatch", shortLabel: "Motorbike", icon: "motorbike" },
+  CAR: { label: "Car Dispatch", shortLabel: "Car", icon: "car" },
 };
+
+function normalizeVehicleType(raw?: string): VehicleKind {
+  const val = (raw || "").toUpperCase().trim();
+  if (val === "BICYCLE" || val === "BIKE_PEDAL") return "BICYCLE";
+  if (val === "CAR" || val === "SEDAN" || val === "VAN") return "CAR";
+  return "MOTORCYCLE";
+}
 
 export default function RiderProfileScreen({
   onBack,
@@ -62,73 +76,271 @@ export default function RiderProfileScreen({
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  // Edit Vehicle Modal State
+  const [editModalVisible, setEditModalVisible] = useState(false);
+  const [isSavingVehicle, setIsSavingVehicle] = useState(false);
+  const [editForm, setEditForm] = useState({
+    vehicle_type: "BICYCLE" as VehicleKind,
+    plate_number: "",
+    vehicle_make: "",
+    vehicle_model: "",
+    vehicle_year: "",
+    vehicle_color: "",
+    vehicle_photo_uri: "",
+  });
+
+  const initialVehicle = normalizeVehicleType(propVehicleType);
+
   const [profileState, setProfileState] = useState({
     fullName: propFullName || "Rider",
     phoneNumber: propPhoneNumber || "",
     avatarUri: propAvatarUri || "",
-    rawVehicleType: "MOTORCYCLE",
-    vehicleLabel: propVehicleType || "Motorbike Dispatch",
-    plateNumber: propPlateNumber || "Not set",
+    vehiclePhotoUri: "",
+    rawVehicleType: initialVehicle as VehicleKind,
+    vehicleLabel: VEHICLE_META[initialVehicle].label,
+    vehicleSpecs: "",
+    vehicleMake: "",
+    vehicleModel: "",
+    vehicleYear: "",
+    vehicleColor: "",
+    plateNumber: propPlateNumber || "",
     rating: propRating,
     totalTrips: propTotalTrips,
-    verificationStatus: "INCOMPLETE",
+    verificationStatus: "PENDING",
+    adminNote: "",
+    isApproved: false,
     hasNin: false,
+    hasSelfie: false,
     hasLicenseOrCard: false,
     hasInsurance: false,
   });
 
-  const loadRiderProfile = useCallback(async (isPullRefresh = false) => {
-    if (isPullRefresh) {
-      setIsRefreshing(true);
-    } else {
-      setIsLoading(true);
-    }
+  const loadRiderProfile = useCallback(
+    async (isPullRefresh = false) => {
+      if (isPullRefresh) {
+        setIsRefreshing(true);
+      } else {
+        setIsLoading(true);
+      }
 
-    try {
-      const res = await axiosInstance.get("auth/users/me/");
-      const user = res.data || {};
-      const rp = user.rider_profile || {};
+      try {
+        const res = await axiosInstance.get("auth/users/me/");
+        const user = res.data || {};
+        const rp = user.rider_profile || user;
 
-      const combinedName = `${user.first_name || ""} ${user.last_name || ""}`.trim();
-      const vType = (rp.vehicle_type || "MOTORCYCLE").toUpperCase();
-      const makeModel = [rp.vehicle_make, rp.vehicle_model].filter(Boolean).join(" ");
-      const baseLabel = VEHICLE_META[vType]?.label || `${vType} Dispatch`;
+        const combinedName = `${user.first_name || ""} ${user.last_name || ""}`.trim();
+        const vType = normalizeVehicleType(rp.vehicle_type || propVehicleType);
+        const makeModel = [rp.vehicle_make, rp.vehicle_model].filter(Boolean).join(" ");
+        const yearColor = [rp.vehicle_year, rp.vehicle_color].filter(Boolean).join(" • ");
+        const specs = [makeModel, yearColor].filter(Boolean).join(" — ");
 
-      setProfileState({
-        fullName: combinedName || user.username || propFullName || "Rider",
-        phoneNumber: user.phone_number || propPhoneNumber || "",
-        avatarUri: rp.live_selfie || user.avatar || propAvatarUri || "",
-        rawVehicleType: vType,
-        vehicleLabel: makeModel ? `${baseLabel} (${makeModel})` : baseLabel,
-        plateNumber:
-          rp.plate_number ||
-          (vType === "BICYCLE" ? "No Plate (Bicycle)" : "Not set"),
-        rating:
-          rp.rating !== undefined && rp.rating !== null
-            ? Number(rp.rating).toFixed(2)
-            : propRating,
-        totalTrips:
-          typeof rp.completed_trips === "number"
-            ? rp.completed_trips
-            : typeof rp.total_trips === "number"
+        const statusRaw = (
+          rp.verification_status ||
+          (rp.is_approved ? "APPROVED" : "PENDING")
+        ).toUpperCase();
+
+        setProfileState({
+          fullName: combinedName || user.username || propFullName || "Rider",
+          phoneNumber: user.phone_number || propPhoneNumber || "",
+          avatarUri: rp.live_selfie || user.avatar || propAvatarUri || "",
+          vehiclePhotoUri: rp.vehicle_photo || "",
+          rawVehicleType: vType,
+          vehicleLabel: VEHICLE_META[vType].label,
+          vehicleSpecs: specs,
+          vehicleMake: rp.vehicle_make || "",
+          vehicleModel: rp.vehicle_model || "",
+          vehicleYear: rp.vehicle_year ? String(rp.vehicle_year) : "",
+          vehicleColor: rp.vehicle_color || "",
+          plateNumber: rp.plate_number || propPlateNumber || "",
+          rating:
+            rp.rating !== undefined && rp.rating !== null
+              ? Number(rp.rating).toFixed(2)
+              : propRating,
+          totalTrips:
+            typeof rp.completed_trips === "number"
+              ? rp.completed_trips
+              : typeof rp.total_trips === "number"
               ? rp.total_trips
               : propTotalTrips,
-        verificationStatus: (rp.verification_status || "INCOMPLETE").toUpperCase(),
-        hasNin: Boolean(rp.nin_number || rp.nin_id_card_image),
-        hasLicenseOrCard: Boolean(rp.driver_license || rp.riders_card),
-        hasInsurance: Boolean(rp.vehicle_insurance),
-      });
-    } catch (error) {
-      console.log("Failed to refresh rider profile:", error);
-    } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
-    }
-  }, [propAvatarUri, propFullName, propPhoneNumber, propPlateNumber, propRating, propTotalTrips, propVehicleType]);
+          verificationStatus: statusRaw,
+          adminNote: rp.admin_note || "",
+          isApproved: Boolean(rp.is_approved || statusRaw === "APPROVED"),
+          hasNin: Boolean(rp.nin_number || rp.nin_id_card_image),
+          hasSelfie: Boolean(rp.live_selfie || user.avatar),
+          hasLicenseOrCard: Boolean(rp.driver_license || rp.riders_card),
+          hasInsurance: Boolean(rp.vehicle_insurance),
+        });
+      } catch (error) {
+        console.log("Failed to refresh rider profile:", error);
+      } finally {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+    },
+    [
+      propAvatarUri,
+      propFullName,
+      propPhoneNumber,
+      propPlateNumber,
+      propRating,
+      propTotalTrips,
+      propVehicleType,
+    ]
+  );
 
   useEffect(() => {
     loadRiderProfile(false);
   }, [loadRiderProfile]);
+
+  const handleOpenEditVehicle = () => {
+    if (onEditVehicle) {
+      onEditVehicle();
+      return;
+    }
+
+    setEditForm({
+      vehicle_type: profileState.rawVehicleType,
+      plate_number: profileState.plateNumber,
+      vehicle_make: profileState.vehicleMake,
+      vehicle_model: profileState.vehicleModel,
+      vehicle_year: profileState.vehicleYear,
+      vehicle_color: profileState.vehicleColor,
+      vehicle_photo_uri: profileState.vehiclePhotoUri,
+    });
+    setEditModalVisible(true);
+  };
+
+  const handlePickVehiclePhoto = async () => {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert(
+        "Permission Required",
+        "Allow photo library access to pick a vehicle photo."
+      );
+      return;
+    }
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsEditing: true,
+      aspect: [4, 3],
+      quality: 0.75,
+    });
+
+    if (!result.canceled && result.assets?.[0]?.uri) {
+      setEditForm((prev) => ({
+        ...prev,
+        vehicle_photo_uri: result.assets[0].uri,
+      }));
+    }
+  };
+
+  const handleSaveVehicle = async () => {
+    const isBicycleSelected = editForm.vehicle_type === "BICYCLE";
+    const trimmedPlate = editForm.plate_number.trim().toUpperCase();
+    const trimmedMake = editForm.vehicle_make.trim();
+    const trimmedModel = editForm.vehicle_model.trim();
+    const trimmedYear = editForm.vehicle_year.trim();
+    const trimmedColor = editForm.vehicle_color.trim();
+
+    if (!isBicycleSelected && !trimmedPlate) {
+      Alert.alert(
+        "Plate Number Required",
+        `Please enter your ${
+          editForm.vehicle_type === "CAR" ? "car" : "motorbike"
+        } plate number.`
+      );
+      return;
+    }
+
+    setIsSavingVehicle(true);
+    try {
+      const payload: Record<string, any> = {
+        vehicle_type: editForm.vehicle_type,
+        vehicle_color: trimmedColor,
+        vehicle_make: isBicycleSelected ? "" : trimmedMake,
+        vehicle_model: isBicycleSelected ? "" : trimmedModel,
+        vehicle_year: isBicycleSelected ? "" : trimmedYear,
+        plate_number: isBicycleSelected ? "" : trimmedPlate,
+      };
+
+      const hasLocalPhoto =
+        Boolean(editForm.vehicle_photo_uri) &&
+        !/^https?:\/\//i.test(editForm.vehicle_photo_uri);
+
+      let requestBody: Record<string, any> | FormData = payload;
+      let requestConfig: Record<string, any> = {};
+
+      if (hasLocalPhoto) {
+        const formData = new FormData();
+        Object.entries(payload).forEach(([key, val]) => {
+          formData.append(key, val ?? "");
+        });
+
+        const uri = editForm.vehicle_photo_uri;
+        const filename = uri.split("/").pop() || "vehicle.jpg";
+        const extMatch = /\.(\w+)$/.exec(filename);
+        const mimeType = extMatch
+          ? `image/${extMatch[1].toLowerCase()}`
+          : "image/jpeg";
+
+        formData.append("vehicle_photo", {
+          uri,
+          name: filename,
+          type: mimeType,
+        } as any);
+
+        requestBody = formData;
+        requestConfig = {
+          headers: { "Content-Type": "multipart/form-data" },
+        };
+      }
+
+      const res = await axiosInstance.patch(
+        "auth/riders/onboarding/",
+        requestBody,
+        requestConfig
+      );
+      const saved = res.data?.rider_profile || res.data || payload;
+
+      const nextType = normalizeVehicleType(saved.vehicle_type || editForm.vehicle_type);
+      const nextMake = saved.vehicle_make ?? payload.vehicle_make;
+      const nextModel = saved.vehicle_model ?? payload.vehicle_model;
+      const nextYear = saved.vehicle_year ? String(saved.vehicle_year) : payload.vehicle_year;
+      const nextColor = saved.vehicle_color ?? payload.vehicle_color;
+      const nextPlate =
+        nextType === "BICYCLE" ? "" : (saved.plate_number ?? payload.plate_number);
+      const nextPhoto = saved.vehicle_photo || editForm.vehicle_photo_uri || "";
+
+      const makeModel = [nextMake, nextModel].filter(Boolean).join(" ");
+      const yearColor = [nextYear, nextColor].filter(Boolean).join(" • ");
+      const specs = [makeModel, yearColor].filter(Boolean).join(" — ");
+
+      setProfileState((prev) => ({
+        ...prev,
+        rawVehicleType: nextType,
+        vehicleLabel: VEHICLE_META[nextType].label,
+        vehicleSpecs: specs,
+        vehicleMake: nextMake,
+        vehicleModel: nextModel,
+        vehicleYear: nextYear,
+        vehicleColor: nextColor,
+        plateNumber: nextPlate,
+        vehiclePhotoUri: nextPhoto,
+      }));
+
+      setEditModalVisible(false);
+      Alert.alert("Updated", "Your vehicle setup has been saved.");
+    } catch (error: any) {
+      console.log("Failed to update vehicle setup:", error?.response?.data || error);
+      Alert.alert(
+        "Update Failed",
+        "Could not save vehicle details right now. Please try again."
+      );
+    } finally {
+      setIsSavingVehicle(false);
+    }
+  };
 
   const handleLogout = () => {
     Alert.alert("Log Out", "Are you sure you want to log out of your rider account?", [
@@ -148,10 +360,17 @@ export default function RiderProfileScreen({
     ]);
   };
 
-  const isApproved = profileState.verificationStatus === "APPROVED";
-  const vehicleIcon = VEHICLE_META[profileState.rawVehicleType]?.icon || "motorbike";
+  const isApproved = profileState.isApproved;
+  const vType = profileState.rawVehicleType;
+  const isBicycle = vType === "BICYCLE";
+  const isCar = vType === "CAR";
+  const vehicleIcon = VEHICLE_META[vType].icon;
 
-  const renderKycBadge = (verified: boolean, labelWhenTrue: string, labelWhenFalse: string) => {
+  const renderKycBadge = (
+    verified: boolean,
+    labelWhenTrue: string,
+    labelWhenFalse: string
+  ) => {
     const active = isApproved || verified;
     return (
       <View className="flex-row items-center gap-1">
@@ -215,6 +434,49 @@ export default function RiderProfileScreen({
           </View>
         ) : (
           <>
+            {/* VERIFICATION / ADMIN NOTE BANNER */}
+            {!isApproved && (
+              <View
+                className={`rounded-3xl p-4 mb-5 border ${
+                  profileState.verificationStatus === "REJECTED"
+                    ? "bg-rose-950/30 border-rose-500/40"
+                    : "bg-amber-500/10 border-amber-500/30"
+                }`}
+              >
+                <Text
+                  className={`text-xs font-black uppercase tracking-wider mb-1 ${
+                    profileState.verificationStatus === "REJECTED"
+                      ? "text-rose-400"
+                      : "text-amber-400"
+                  }`}
+                >
+                  Status: {profileState.verificationStatus.replace("_", " ")}
+                </Text>
+
+                <Text className="text-slate-200 text-xs leading-5">
+                  {profileState.adminNote
+                    ? profileState.adminNote
+                    : profileState.verificationStatus === "UNDER_REVIEW"
+                    ? "Your documents are currently being reviewed by our team."
+                    : "Please review your verification details and submit any requested updates."}
+                </Text>
+
+                {(profileState.verificationStatus === "NEEDS_CORRECTION" ||
+                  profileState.verificationStatus === "REJECTED" ||
+                  profileState.verificationStatus === "INCOMPLETE") && (
+                  <TouchableOpacity
+                    onPress={onKycDocuments}
+                    activeOpacity={0.8}
+                    className="mt-3 self-start px-4 py-2 rounded-xl bg-[#E11D48]"
+                  >
+                    <Text className="text-white text-xs font-extrabold">
+                      Fix & Resubmit Details
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
+
             {/* PROFILE RIDER CARD */}
             <View className="bg-[#111B2A] border border-slate-800 rounded-3xl p-5 mb-5 shadow-2xl">
               <View className="flex-row items-center">
@@ -239,7 +501,9 @@ export default function RiderProfileScreen({
 
                 <View className="ml-4 flex-1">
                   <View className="flex-row items-center gap-2 mb-1 flex-wrap">
-                    <Text className="text-white text-lg font-black">{profileState.fullName}</Text>
+                    <Text className="text-white text-lg font-black">
+                      {profileState.fullName}
+                    </Text>
                     <View
                       className={`px-2 py-0.5 rounded-full border ${
                         isApproved
@@ -258,13 +522,17 @@ export default function RiderProfileScreen({
                   </View>
 
                   {profileState.phoneNumber ? (
-                    <Text className="text-slate-400 text-xs mb-1.5">{profileState.phoneNumber}</Text>
+                    <Text className="text-slate-400 text-xs mb-1.5">
+                      {profileState.phoneNumber}
+                    </Text>
                   ) : null}
 
                   <View className="flex-row items-center gap-3">
                     <View className="flex-row items-center gap-1">
                       <Ionicons name="star" size={14} color="#FBBF24" />
-                      <Text className="text-amber-400 text-xs font-black">{profileState.rating}</Text>
+                      <Text className="text-amber-400 text-xs font-black">
+                        {profileState.rating}
+                      </Text>
                     </View>
                     <Text className="text-slate-600 text-xs">•</Text>
                     <Text className="text-slate-300 text-xs font-bold">
@@ -281,38 +549,63 @@ export default function RiderProfileScreen({
                 <Text className="text-white text-xs font-black uppercase tracking-wider">
                   Vehicle Setup
                 </Text>
-                <TouchableOpacity onPress={onEditVehicle}>
+                <TouchableOpacity
+                  onPress={handleOpenEditVehicle}
+                  activeOpacity={0.75}
+                  className="px-3 py-1 rounded-full bg-[#E11D48]/10 border border-[#E11D48]/30"
+                >
                   <Text className="text-[#E11D48] text-xs font-extrabold">Edit</Text>
                 </TouchableOpacity>
               </View>
 
-              <View className="flex-row items-center gap-3 bg-[#090D16] border border-slate-800 p-3.5 rounded-2xl mb-3">
+              <View className="flex-row items-center gap-3 bg-[#090D16] border border-slate-800 p-3.5 rounded-2xl">
                 <View className="w-10 h-10 rounded-xl bg-[#E11D48]/10 border border-[#E11D48]/30 items-center justify-center">
-                  <MaterialCommunityIcons name={vehicleIcon} size={22} color="#E11D48" />
+                  <MaterialCommunityIcons
+                    name={vehicleIcon}
+                    size={22}
+                    color="#E11D48"
+                  />
                 </View>
                 <View className="flex-1">
                   <Text className="text-slate-400 text-[10px] font-bold uppercase">
-                    Dispatch Type
+                    Dispatch Vehicle
                   </Text>
                   <Text className="text-white text-xs font-extrabold">
                     {profileState.vehicleLabel}
                   </Text>
+                  {profileState.vehicleSpecs ? (
+                    <Text className="text-slate-400 text-[11px] mt-0.5">
+                      {profileState.vehicleSpecs}
+                    </Text>
+                  ) : null}
                 </View>
               </View>
 
-              <View className="flex-row items-center gap-3 bg-[#090D16] border border-slate-800 p-3.5 rounded-2xl">
-                <View className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 items-center justify-center">
-                  <Ionicons name="card-outline" size={20} color="#38BDF8" />
+              {!isBicycle && (
+                <View className="flex-row items-center gap-3 bg-[#090D16] border border-slate-800 p-3.5 rounded-2xl mt-3">
+                  <View className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 items-center justify-center">
+                    <Ionicons name="card-outline" size={20} color="#38BDF8" />
+                  </View>
+                  <View className="flex-1">
+                    <Text className="text-slate-400 text-[10px] font-bold uppercase">
+                      Plate Number
+                    </Text>
+                    <Text className="text-white text-xs font-extrabold tracking-wider">
+                      {profileState.plateNumber || "Not provided"}
+                    </Text>
+                  </View>
                 </View>
-                <View className="flex-1">
-                  <Text className="text-slate-400 text-[10px] font-bold uppercase">
-                    Plate Number
-                  </Text>
-                  <Text className="text-white text-xs font-extrabold tracking-wider">
-                    {profileState.plateNumber}
-                  </Text>
+              )}
+
+              {profileState.vehiclePhotoUri ? (
+                <View className="mt-3 overflow-hidden rounded-2xl border border-slate-800 bg-[#090D16]">
+                  <Image
+                    source={{ uri: profileState.vehiclePhotoUri }}
+                    className="h-40 w-full"
+                    resizeMode="cover"
+                  />
                 </View>
-              </View>
+              ) : null}
             </View>
 
             {/* KYC & VERIFICATION STATUS */}
@@ -326,29 +619,67 @@ export default function RiderProfileScreen({
                 </TouchableOpacity>
               </View>
 
-              <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
+              <View
+                className={`flex-row items-center justify-between py-2.5 ${
+                  !isBicycle ? "border-b border-slate-800/80" : ""
+                }`}
+              >
                 <View className="flex-row items-center gap-2.5">
                   <Ionicons name="id-card-outline" size={18} color="#94A3B8" />
-                  <Text className="text-slate-200 text-xs font-bold">NIN Verification</Text>
+                  <Text className="text-slate-200 text-xs font-bold">
+                    NIN & Identity Verification
+                  </Text>
                 </View>
-                {renderKycBadge(profileState.hasNin, "Approved", "Pending")}
+                {renderKycBadge(profileState.hasNin, "Submitted", "Pending")}
               </View>
 
-              <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
-                <View className="flex-row items-center gap-2.5">
-                  <Ionicons name="ribbon-outline" size={18} color="#94A3B8" />
-                  <Text className="text-slate-200 text-xs font-bold">Rider License / ID</Text>
+              {isBicycle && (
+                <View className="flex-row items-center justify-between py-2.5 border-t border-slate-800/80">
+                  <View className="flex-row items-center gap-2.5">
+                    <Ionicons name="camera-outline" size={18} color="#94A3B8" />
+                    <Text className="text-slate-200 text-xs font-bold">
+                      Live Selfie Check
+                    </Text>
+                  </View>
+                  {renderKycBadge(profileState.hasSelfie, "Completed", "Pending")}
                 </View>
-                {renderKycBadge(profileState.hasLicenseOrCard, "Verified", "Pending")}
-              </View>
+              )}
 
-              <View className="flex-row items-center justify-between py-2.5">
-                <View className="flex-row items-center gap-2.5">
-                  <Ionicons name="shield-checkmark-outline" size={18} color="#94A3B8" />
-                  <Text className="text-slate-200 text-xs font-bold">Transit Insurance</Text>
-                </View>
-                {renderKycBadge(profileState.hasInsurance, "Active", "Pending")}
-              </View>
+              {!isBicycle && (
+                <>
+                  <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
+                    <View className="flex-row items-center gap-2.5">
+                      <Ionicons name="ribbon-outline" size={18} color="#94A3B8" />
+                      <Text className="text-slate-200 text-xs font-bold">
+                        {isCar ? "Driver's License" : "Rider's Card / Bike License"}
+                      </Text>
+                    </View>
+                    {renderKycBadge(
+                      profileState.hasLicenseOrCard,
+                      "Submitted",
+                      "Pending"
+                    )}
+                  </View>
+
+                  <View className="flex-row items-center justify-between py-2.5">
+                    <View className="flex-row items-center gap-2.5">
+                      <Ionicons
+                        name="shield-checkmark-outline"
+                        size={18}
+                        color="#94A3B8"
+                      />
+                      <Text className="text-slate-200 text-xs font-bold">
+                        {isCar ? "Vehicle Insurance" : "Bike Transit Insurance"}
+                      </Text>
+                    </View>
+                    {renderKycBadge(
+                      profileState.hasInsurance,
+                      "Active",
+                      "Pending"
+                    )}
+                  </View>
+                </>
+              )}
             </View>
 
             {/* SETTINGS TOGGLE */}
@@ -358,7 +689,9 @@ export default function RiderProfileScreen({
                   <Ionicons name="flash-outline" size={20} color="#FBBF24" />
                 </View>
                 <View className="flex-1">
-                  <Text className="text-white text-xs font-extrabold">Auto-Accept Orders</Text>
+                  <Text className="text-white text-xs font-extrabold">
+                    Auto-Accept Orders
+                  </Text>
                   <Text className="text-slate-400 text-[10px]">
                     Automatically accept high-priority trips nearby
                   </Text>
@@ -383,7 +716,9 @@ export default function RiderProfileScreen({
                   <Ionicons name="swap-horizontal" size={20} color="#E11D48" />
                 </View>
                 <View>
-                  <Text className="text-white text-xs font-black">Switch to Customer Mode</Text>
+                  <Text className="text-white text-xs font-black">
+                    Switch to Customer Mode
+                  </Text>
                   <Text className="text-slate-400 text-[10px]">
                     Book deliveries or send packages
                   </Text>
@@ -406,6 +741,230 @@ export default function RiderProfileScreen({
           </>
         )}
       </ScrollView>
+
+      {/* EDIT VEHICLE MODAL */}
+      <Modal
+        visible={editModalVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setEditModalVisible(false)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          className="flex-1 justify-end bg-black/80"
+        >
+          <View
+            className="rounded-t-3xl border-t border-slate-800 bg-[#111B2A] px-5 pt-5"
+            style={{ paddingBottom: Math.max(insets.bottom, 20) + 12 }}
+          >
+            <View className="flex-row items-center justify-between mb-4">
+              <Text className="text-white text-base font-black">
+                Edit Vehicle Setup
+              </Text>
+              <TouchableOpacity
+                onPress={() => setEditModalVisible(false)}
+                className="w-9 h-9 rounded-full bg-slate-900 border border-slate-800 items-center justify-center"
+              >
+                <Ionicons name="close" size={18} color="#94A3B8" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Vehicle Type Selector */}
+            <Text className="text-slate-400 text-[11px] font-bold uppercase mb-2">
+              Select Dispatch Vehicle
+            </Text>
+            <View className="flex-row gap-2.5 mb-4">
+              {(["BICYCLE", "MOTORCYCLE", "CAR"] as VehicleKind[]).map((kind) => {
+                const selected = editForm.vehicle_type === kind;
+                return (
+                  <TouchableOpacity
+                    key={kind}
+                    activeOpacity={0.8}
+                    onPress={() =>
+                      setEditForm((prev) => ({ ...prev, vehicle_type: kind }))
+                    }
+                    className={`flex-1 items-center py-3 rounded-2xl border ${
+                      selected
+                        ? "bg-[#E11D48]/15 border-[#E11D48]"
+                        : "bg-[#090D16] border-slate-800"
+                    }`}
+                  >
+                    <MaterialCommunityIcons
+                      name={VEHICLE_META[kind].icon}
+                      size={22}
+                      color={selected ? "#E11D48" : "#94A3B8"}
+                    />
+                    <Text
+                      className={`text-xs font-extrabold mt-1 ${
+                        selected ? "text-white" : "text-slate-400"
+                      }`}
+                    >
+                      {VEHICLE_META[kind].shortLabel}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {/* Bicycle vs Motorbike/Car Fields */}
+            {editForm.vehicle_type === "BICYCLE" ? (
+              <View className="mb-3">
+                <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                  Bicycle Brand / Color (Optional)
+                </Text>
+                <TextInput
+                  value={editForm.vehicle_color}
+                  onChangeText={(txt) =>
+                    setEditForm((prev) => ({ ...prev, vehicle_color: txt }))
+                  }
+                  placeholder="e.g. Black Sport Bicycle"
+                  placeholderTextColor="#64748B"
+                  className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
+                />
+              </View>
+            ) : (
+              <>
+                <View className="mb-3">
+                  <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                    Plate Number *
+                  </Text>
+                  <TextInput
+                    value={editForm.plate_number}
+                    onChangeText={(txt) =>
+                      setEditForm((prev) => ({ ...prev, plate_number: txt }))
+                    }
+                    autoCapitalize="characters"
+                    placeholder="e.g. KJA-482-QA"
+                    placeholderTextColor="#64748B"
+                    className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-bold text-white"
+                  />
+                </View>
+
+                <View className="flex-row gap-2.5 mb-3">
+                  <View className="flex-1">
+                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                      Make
+                    </Text>
+                    <TextInput
+                      value={editForm.vehicle_make}
+                      onChangeText={(txt) =>
+                        setEditForm((prev) => ({ ...prev, vehicle_make: txt }))
+                      }
+                      placeholder={
+                        editForm.vehicle_type === "CAR" ? "e.g. Toyota" : "e.g. Bajaj"
+                      }
+                      placeholderTextColor="#64748B"
+                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
+                    />
+                  </View>
+
+                  <View className="flex-1">
+                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                      Model
+                    </Text>
+                    <TextInput
+                      value={editForm.vehicle_model}
+                      onChangeText={(txt) =>
+                        setEditForm((prev) => ({ ...prev, vehicle_model: txt }))
+                      }
+                      placeholder={
+                        editForm.vehicle_type === "CAR" ? "e.g. Corolla" : "e.g. Boxer BM100"
+                      }
+                      placeholderTextColor="#64748B"
+                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
+                    />
+                  </View>
+                </View>
+
+                <View className="flex-row gap-2.5 mb-3">
+                  <View className="flex-1">
+                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                      Year
+                    </Text>
+                    <TextInput
+                      value={editForm.vehicle_year}
+                      onChangeText={(txt) =>
+                        setEditForm((prev) => ({ ...prev, vehicle_year: txt }))
+                      }
+                      keyboardType="numeric"
+                      maxLength={4}
+                      placeholder="e.g. 2019"
+                      placeholderTextColor="#64748B"
+                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
+                    />
+                  </View>
+
+                  <View className="flex-1">
+                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                      Color
+                    </Text>
+                    <TextInput
+                      value={editForm.vehicle_color}
+                      onChangeText={(txt) =>
+                        setEditForm((prev) => ({ ...prev, vehicle_color: txt }))
+                      }
+                      placeholder="e.g. Red / Black"
+                      placeholderTextColor="#64748B"
+                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
+                    />
+                  </View>
+                </View>
+              </>
+            )}
+
+            {/* Vehicle Photo Picker */}
+            <View className="mb-4">
+              <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
+                Vehicle Photo
+              </Text>
+              <TouchableOpacity
+                onPress={handlePickVehiclePhoto}
+                activeOpacity={0.8}
+                className="flex-row items-center justify-between rounded-2xl border border-slate-800 bg-[#090D16] px-4 py-3"
+              >
+                <View className="flex-row items-center gap-2.5 flex-1">
+                  <Ionicons name="image-outline" size={18} color="#38BDF8" />
+                  <Text
+                    numberOfLines={1}
+                    className="text-xs font-semibold text-slate-200 flex-1"
+                  >
+                    {editForm.vehicle_photo_uri
+                      ? "Change Vehicle Photo"
+                      : "Choose Vehicle Photo"}
+                  </Text>
+                </View>
+                <Text className="text-[11px] font-bold text-[#E11D48]">Browse</Text>
+              </TouchableOpacity>
+
+              {editForm.vehicle_photo_uri ? (
+                <View className="mt-2.5 overflow-hidden rounded-2xl border border-slate-800 bg-[#090D16]">
+                  <Image
+                    source={{ uri: editForm.vehicle_photo_uri }}
+                    className="h-28 w-full"
+                    resizeMode="cover"
+                  />
+                </View>
+              ) : null}
+            </View>
+
+            <TouchableOpacity
+              activeOpacity={0.85}
+              disabled={isSavingVehicle}
+              onPress={handleSaveVehicle}
+              className="h-13 py-3.5 rounded-2xl bg-[#E11D48] items-center justify-center flex-row"
+            >
+              {isSavingVehicle ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text className="text-white text-xs font-black">
+                  Save Vehicle Details
+                </Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </View>
   );
 }

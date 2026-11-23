@@ -516,7 +516,7 @@ export default function ProfileScreen({
                 Switch to Rider Mode
               </Text>
               <Text className="mt-0.5 text-xs text-slate-400">
-                Accept delivery runs and earn money across Lagos
+                Accept delivery runs and earn money across 
               </Text>
             </View>
 
