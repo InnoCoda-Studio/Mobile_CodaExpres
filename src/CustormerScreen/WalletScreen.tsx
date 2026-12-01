@@ -11,11 +11,11 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
-  Linking,
   Clipboard,
   AppState,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as WebBrowser from "expo-web-browser";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import axiosInstance from "../api/client";
@@ -218,7 +218,7 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
     };
   }, [fetchWallet, handleVerifyPayment]);
 
-  // Automatically verify pendingReference when returning from background/browser
+  // Automatically verify pendingReference when returning from background
   useEffect(() => {
     const subscription = AppState.addEventListener("change", async (nextAppState) => {
       const prevState = appStateRef.current;
@@ -308,9 +308,13 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
         return;
       }
 
-      await persistPendingReference(String(reference));
+      const refStr = String(reference);
+      await persistPendingReference(refStr);
       setTopUpModal(false);
-      await Linking.openURL(authorization_url);
+      setIsSubmitting(false);
+
+      await WebBrowser.openBrowserAsync(String(authorization_url));
+      await handleVerifyPayment(refStr, false);
     } catch (err: any) {
       const msg =
         err?.response?.data?.error ||
@@ -371,7 +375,7 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
                 Checking Payment Status
               </Text>
               <Text className="text-slate-300 text-[11px] mt-1">
-                Saved for automatic check when you return or reopen. Tap Verify to retry now.
+                Verifies right after checkout closes or when you reopen. Tap Verify to retry now.
               </Text>
             </View>
             <TouchableOpacity
