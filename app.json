@@ -32,7 +32,8 @@
           "RNMapboxMapsDownloadToken": "pk.eyJ1IjoiaW5ub2NvZGEiLCJhIjoiY212ZjE3NXBnMDBndTJ5cjI2bnkzejg1eiJ9.qbPEK--lMHUSft-0yMqRsg"
         }
       ],
-      "expo-localization"
+      "expo-localization",
+      "expo-web-browser"
     ]
   }
 }

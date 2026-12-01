@@ -40,6 +40,14 @@ interface RiderProfileScreenProps {
 
 type VehicleKind = "BICYCLE" | "MOTORCYCLE" | "CAR";
 
+type KycDocField =
+  | "riders_card"
+  | "driver_license"
+  | "vehicle_insurance"
+  | "road_worthiness"
+  | "lasaa_permit"
+  | "nipost_permit";
+
 const VEHICLE_META: Record<
   VehicleKind,
   { label: string; shortLabel: string; icon: "bicycle" | "motorbike" | "car" }
@@ -54,6 +62,13 @@ function normalizeVehicleType(raw?: string): VehicleKind {
   if (val === "BICYCLE" || val === "BIKE_PEDAL") return "BICYCLE";
   if (val === "CAR" || val === "SEDAN" || val === "VAN") return "CAR";
   return "MOTORCYCLE";
+}
+
+function maskNin(nin?: string): string {
+  if (!nin) return "";
+  const clean = String(nin).trim();
+  if (clean.length <= 4) return clean;
+  return `${"*".repeat(clean.length - 4)}${clean.slice(-4)}`;
 }
 
 export default function RiderProfileScreen({
@@ -89,6 +104,11 @@ export default function RiderProfileScreen({
     vehicle_photo_uri: "",
   });
 
+  // KYC Documents Modal State
+  const [kycModalVisible, setKycModalVisible] = useState(false);
+  const [isSavingKyc, setIsSavingKyc] = useState(false);
+  const [kycDrafts, setKycDrafts] = useState<Partial<Record<KycDocField, string>>>({});
+
   const initialVehicle = normalizeVehicleType(propVehicleType);
 
   const [profileState, setProfileState] = useState({
@@ -109,10 +129,15 @@ export default function RiderProfileScreen({
     verificationStatus: "PENDING",
     adminNote: "",
     isApproved: false,
+    maskedNin: "",
     hasNin: false,
     hasSelfie: false,
-    hasLicenseOrCard: false,
-    hasInsurance: false,
+    ridersCardUri: "",
+    driverLicenseUri: "",
+    vehicleInsuranceUri: "",
+    roadWorthinessUri: "",
+    lasaaPermitUri: "",
+    nipostPermitUri: "",
   });
 
   const loadRiderProfile = useCallback(
@@ -142,7 +167,7 @@ export default function RiderProfileScreen({
         setProfileState({
           fullName: combinedName || user.username || propFullName || "Rider",
           phoneNumber: user.phone_number || propPhoneNumber || "",
-          avatarUri: rp.live_selfie || user.avatar || propAvatarUri || "",
+          avatarUri: rp.live_selfie || rp.rider_profile || user.avatar || propAvatarUri || "",
           vehiclePhotoUri: rp.vehicle_photo || "",
           rawVehicleType: vType,
           vehicleLabel: VEHICLE_META[vType].label,
@@ -165,10 +190,15 @@ export default function RiderProfileScreen({
           verificationStatus: statusRaw,
           adminNote: rp.admin_note || "",
           isApproved: Boolean(rp.is_approved || statusRaw === "APPROVED"),
+          maskedNin: maskNin(rp.nin_number),
           hasNin: Boolean(rp.nin_number || rp.nin_id_card_image),
-          hasSelfie: Boolean(rp.live_selfie || user.avatar),
-          hasLicenseOrCard: Boolean(rp.driver_license || rp.riders_card),
-          hasInsurance: Boolean(rp.vehicle_insurance),
+          hasSelfie: Boolean(rp.live_selfie || rp.rider_profile || user.avatar),
+          ridersCardUri: rp.riders_card || "",
+          driverLicenseUri: rp.driver_license || "",
+          vehicleInsuranceUri: rp.vehicle_insurance || "",
+          roadWorthinessUri: rp.road_worthiness || "",
+          lasaaPermitUri: rp.lasaa_permit || "",
+          nipostPermitUri: rp.nipost_permit || "",
         });
       } catch (error) {
         console.log("Failed to refresh rider profile:", error);
@@ -210,6 +240,15 @@ export default function RiderProfileScreen({
     setEditModalVisible(true);
   };
 
+  const handleOpenKycModal = () => {
+    if (onKycDocuments) {
+      onKycDocuments();
+      return;
+    }
+    setKycDrafts({});
+    setKycModalVisible(true);
+  };
+
   const handlePickVehiclePhoto = async () => {
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!permission.granted) {
@@ -232,6 +271,80 @@ export default function RiderProfileScreen({
         ...prev,
         vehicle_photo_uri: result.assets[0].uri,
       }));
+    }
+  };
+
+  const handlePickKycDoc = async (field: KycDocField) => {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) {
+      Alert.alert(
+        "Permission Required",
+        "Allow photo library access to select your document image."
+      );
+      return;
+    }
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ["images"],
+      allowsEditing: true,
+      quality: 0.8,
+    });
+
+    if (!result.canceled && result.assets?.[0]?.uri) {
+      setKycDrafts((prev) => ({
+        ...prev,
+        [field]: result.assets[0].uri,
+      }));
+    }
+  };
+
+  const handleSaveKycDocs = async () => {
+    const entries = Object.entries(kycDrafts).filter(([, uri]) => Boolean(uri)) as [
+      KycDocField,
+      string
+    ][];
+
+    if (entries.length === 0) {
+      setKycModalVisible(false);
+      return;
+    }
+
+    setIsSavingKyc(true);
+    try {
+      const formData = new FormData();
+      entries.forEach(([field, uri]) => {
+        const filename = uri.split("/").pop() || `${field}.jpg`;
+        const extMatch = /\.(\w+)$/.exec(filename);
+        const mimeType = extMatch
+          ? `image/${extMatch[1].toLowerCase()}`
+          : "image/jpeg";
+
+        formData.append(field, {
+          uri,
+          name: filename,
+          type: mimeType,
+        } as any);
+      });
+
+      await axiosInstance.patch("auth/riders/onboarding/", formData, {
+        headers: { "Content-Type": "multipart/form-data" },
+      });
+
+      await loadRiderProfile(false);
+      setKycDrafts({});
+      setKycModalVisible(false);
+      Alert.alert(
+        "Documents Submitted",
+        "Your updated documents have been submitted for verification."
+      );
+    } catch (error: any) {
+      console.log("Failed to upload KYC documents:", error?.response?.data || error);
+      Alert.alert(
+        "Upload Failed",
+        "Could not upload your documents right now. Please try again."
+      );
+    } finally {
+      setIsSavingKyc(false);
     }
   };
 
@@ -366,22 +479,40 @@ export default function RiderProfileScreen({
   const isCar = vType === "CAR";
   const vehicleIcon = VEHICLE_META[vType].icon;
 
+  const hasLicenseOrCard = isCar
+    ? Boolean(profileState.driverLicenseUri)
+    : Boolean(profileState.ridersCardUri);
+  const hasInsurance = Boolean(profileState.vehicleInsuranceUri);
+  const hasRoadWorthiness = Boolean(profileState.roadWorthinessUri);
+  const hasLasaa = Boolean(profileState.lasaaPermitUri);
+
   const renderKycBadge = (
     verified: boolean,
     labelWhenTrue: string,
-    labelWhenFalse: string
+    labelWhenFalse: string,
+    isOptional = false
   ) => {
     const active = isApproved || verified;
     return (
       <View className="flex-row items-center gap-1">
         <Ionicons
-          name={active ? "checkmark-circle" : "time-outline"}
+          name={
+            active
+              ? "checkmark-circle"
+              : isOptional
+              ? "remove-circle-outline"
+              : "time-outline"
+          }
           size={16}
-          color={active ? "#34D399" : "#FBBF24"}
+          color={active ? "#34D399" : isOptional ? "#64748B" : "#FBBF24"}
         />
         <Text
           className={`text-[11px] font-extrabold ${
-            active ? "text-emerald-400" : "text-amber-400"
+            active
+              ? "text-emerald-400"
+              : isOptional
+              ? "text-slate-400"
+              : "text-amber-400"
           }`}
         >
           {active ? labelWhenTrue : labelWhenFalse}
@@ -389,6 +520,69 @@ export default function RiderProfileScreen({
       </View>
     );
   };
+
+  const vehicleDocItems: {
+    field: KycDocField;
+    title: string;
+    subtitle: string;
+    currentUri: string;
+    optional?: boolean;
+  }[] = isCar
+    ? [
+        {
+          field: "driver_license",
+          title: "Driver's License",
+          subtitle: "Valid FRSC driver's license",
+          currentUri: profileState.driverLicenseUri,
+        },
+        {
+          field: "vehicle_insurance",
+          title: "Vehicle Insurance",
+          subtitle: "Active third-party or comprehensive certificate",
+          currentUri: profileState.vehicleInsuranceUri,
+        },
+        {
+          field: "road_worthiness",
+          title: "Road Worthiness",
+          subtitle: "Current vehicle road worthiness certificate",
+          currentUri: profileState.roadWorthinessUri,
+        },
+        {
+          field: "lasaa_permit",
+          title: "LASAA Branding Permit",
+          subtitle: "Optional — required only if vehicle has commercial branding",
+          currentUri: profileState.lasaaPermitUri,
+          optional: true,
+        },
+      ]
+    : [
+        {
+          field: "riders_card",
+          title: "Rider's Card / Class A License",
+          subtitle: "Valid dispatch rider's permit or motorbike license",
+          currentUri: profileState.ridersCardUri,
+        },
+        {
+          field: "vehicle_insurance",
+          title: "Bike Transit Insurance",
+          subtitle: "Active motorbike insurance certificate",
+          currentUri: profileState.vehicleInsuranceUri,
+        },
+        {
+          field: "lasaa_permit",
+          title: "LASAA Branding Permit",
+          subtitle: "Optional — required only if dispatch box is branded",
+          currentUri: profileState.lasaaPermitUri,
+          optional: true,
+        },
+        {
+          field: "nipost_permit",
+          title: "NIPOST / Courier Permit",
+          subtitle: "Optional courier regulatory permit",
+          currentUri: profileState.nipostPermitUri,
+          optional: true,
+        },
+      ];
 
   return (
     <View className="flex-1 bg-[#06090F]" style={{ paddingTop: insets.top }}>
@@ -465,19 +659,19 @@ export default function RiderProfileScreen({
                   profileState.verificationStatus === "REJECTED" ||
                   profileState.verificationStatus === "INCOMPLETE") && (
                   <TouchableOpacity
-                    onPress={onKycDocuments}
+                    onPress={handleOpenKycModal}
                     activeOpacity={0.8}
                     className="mt-3 self-start px-4 py-2 rounded-xl bg-[#E11D48]"
                   >
                     <Text className="text-white text-xs font-extrabold">
-                      Fix & Resubmit Details
+                      {isBicycle ? "Review Verification Status" : "Fix & Resubmit Details"}
                     </Text>
                   </TouchableOpacity>
                 )}
               </View>
             )}
 
-            {/* PROFILE RIDER CARD */}
+            {/* PROFILE RIDER CARD (LOCKED PROFILE PHOTO) */}
             <View className="bg-[#111B2A] border border-slate-800 rounded-3xl p-5 mb-5 shadow-2xl">
               <View className="flex-row items-center">
                 <View className="relative">
@@ -614,54 +808,60 @@ export default function RiderProfileScreen({
                 <Text className="text-white text-xs font-black uppercase tracking-wider">
                   KYC Verification Documents
                 </Text>
-                <TouchableOpacity onPress={onKycDocuments}>
-                  <Text className="text-slate-400 text-xs font-bold">Manage</Text>
-                </TouchableOpacity>
+                {!isBicycle && (
+                  <TouchableOpacity onPress={handleOpenKycModal}>
+                    <Text className="text-[#E11D48] text-xs font-extrabold">Manage</Text>
+                  </TouchableOpacity>
+                )}
               </View>
 
+              {/* NIN — Always Locked */}
+              <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
+                <View className="flex-row items-center gap-2.5 flex-1">
+                  <Ionicons name="id-card-outline" size={18} color="#94A3B8" />
+                  <View>
+                    <Text className="text-slate-200 text-xs font-bold">
+                      NIN & Identity Verification
+                    </Text>
+                    {profileState.maskedNin ? (
+                      <Text className="text-slate-400 text-[10px]">
+                        {profileState.maskedNin} • Locked
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
+                {renderKycBadge(profileState.hasNin, "Verified & Locked", "Pending")}
+              </View>
+
+              {/* Live Selfie — Always Locked */}
               <View
                 className={`flex-row items-center justify-between py-2.5 ${
                   !isBicycle ? "border-b border-slate-800/80" : ""
                 }`}
               >
                 <View className="flex-row items-center gap-2.5">
-                  <Ionicons name="id-card-outline" size={18} color="#94A3B8" />
+                  <Ionicons name="lock-closed-outline" size={18} color="#94A3B8" />
                   <Text className="text-slate-200 text-xs font-bold">
-                    NIN & Identity Verification
+                    Live Selfie / Profile Photo
                   </Text>
                 </View>
-                {renderKycBadge(profileState.hasNin, "Submitted", "Pending")}
+                {renderKycBadge(profileState.hasSelfie, "Locked", "Pending")}
               </View>
 
-              {isBicycle && (
-                <View className="flex-row items-center justify-between py-2.5 border-t border-slate-800/80">
-                  <View className="flex-row items-center gap-2.5">
-                    <Ionicons name="camera-outline" size={18} color="#94A3B8" />
-                    <Text className="text-slate-200 text-xs font-bold">
-                      Live Selfie Check
-                    </Text>
-                  </View>
-                  {renderKycBadge(profileState.hasSelfie, "Completed", "Pending")}
-                </View>
-              )}
-
+              {/* Motorbike / Car Specific Documents Only (Hidden for Bicycle) */}
               {!isBicycle && (
                 <>
                   <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
                     <View className="flex-row items-center gap-2.5">
                       <Ionicons name="ribbon-outline" size={18} color="#94A3B8" />
                       <Text className="text-slate-200 text-xs font-bold">
-                        {isCar ? "Driver's License" : "Rider's Card / Bike License"}
+                        {isCar ? "Driver's License" : "Rider's Card / Class A"}
                       </Text>
                     </View>
-                    {renderKycBadge(
-                      profileState.hasLicenseOrCard,
-                      "Submitted",
-                      "Pending"
-                    )}
+                    {renderKycBadge(hasLicenseOrCard, "Submitted", "Required")}
                   </View>
 
-                  <View className="flex-row items-center justify-between py-2.5">
+                  <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
                     <View className="flex-row items-center gap-2.5">
                       <Ionicons
                         name="shield-checkmark-outline"
@@ -672,11 +872,29 @@ export default function RiderProfileScreen({
                         {isCar ? "Vehicle Insurance" : "Bike Transit Insurance"}
                       </Text>
                     </View>
-                    {renderKycBadge(
-                      profileState.hasInsurance,
-                      "Active",
-                      "Pending"
-                    )}
+                    {renderKycBadge(hasInsurance, "Submitted", "Required")}
+                  </View>
+
+                  {isCar && (
+                    <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
+                      <View className="flex-row items-center gap-2.5">
+                        <Ionicons name="car-sport-outline" size={18} color="#94A3B8" />
+                        <Text className="text-slate-200 text-xs font-bold">
+                          Road Worthiness
+                        </Text>
+                      </View>
+                      {renderKycBadge(hasRoadWorthiness, "Submitted", "Required")}
+                    </View>
+                  )}
+
+                  <View className="flex-row items-center justify-between py-2.5">
+                    <View className="flex-row items-center gap-2.5">
+                      <Ionicons name="document-text-outline" size={18} color="#94A3B8" />
+                      <Text className="text-slate-200 text-xs font-bold">
+                        LASAA Branding Permit
+                      </Text>
+                    </View>
+                    {renderKycBadge(hasLasaa, "Uploaded", "Optional", true)}
                   </View>
                 </>
               )}
@@ -770,7 +988,6 @@ export default function RiderProfileScreen({
               </TouchableOpacity>
             </View>
 
-            {/* Vehicle Type Selector */}
             <Text className="text-slate-400 text-[11px] font-bold uppercase mb-2">
               Select Dispatch Vehicle
             </Text>
@@ -807,7 +1024,6 @@ export default function RiderProfileScreen({
               })}
             </View>
 
-            {/* Bicycle vs Motorbike/Car Fields */}
             {editForm.vehicle_type === "BICYCLE" ? (
               <View className="mb-3">
                 <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
@@ -913,7 +1129,6 @@ export default function RiderProfileScreen({
               </>
             )}
 
-            {/* Vehicle Photo Picker */}
             <View className="mb-4">
               <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
                 Vehicle Photo
@@ -964,6 +1179,106 @@ export default function RiderProfileScreen({
             </TouchableOpacity>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      {/* MANAGE KYC DOCUMENTS MODAL (MOTORBIKE / CAR ONLY — NIN & PHOTO LOCKED) */}
+      <Modal
+        visible={kycModalVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setKycModalVisible(false)}
+      >
+        <View className="flex-1 justify-end bg-black/80">
+          <View
+            className="max-h-[85%] rounded-t-3xl border-t border-slate-800 bg-[#111B2A] px-5 pt-5"
+            style={{ paddingBottom: Math.max(insets.bottom, 20) + 12 }}
+          >
+            <View className="flex-row items-center justify-between mb-3">
+              <Text className="text-white text-base font-black">
+                Vehicle & Permit Documents
+              </Text>
+              <TouchableOpacity
+                onPress={() => setKycModalVisible(false)}
+                className="w-9 h-9 rounded-full bg-slate-900 border border-slate-800 items-center justify-center"
+              >
+                <Ionicons name="close" size={18} color="#94A3B8" />
+              </TouchableOpacity>
+            </View>
+
+            <Text className="text-slate-400 text-[11px] leading-4 mb-4">
+              Your NIN and profile selfie are permanently locked. Upload or update your{" "}
+              {isCar ? "car" : "motorbike"} documents below.
+            </Text>
+
+            <ScrollView showsVerticalScrollIndicator={false} className="mb-4">
+              {vehicleDocItems.map((doc) => {
+                const draftUri = kycDrafts[doc.field];
+                const displayUri = draftUri || doc.currentUri;
+
+                return (
+                  <View
+                    key={doc.field}
+                    className="rounded-2xl border border-slate-800 bg-[#090D16] p-3.5 mb-3"
+                  >
+                    <View className="flex-row items-center justify-between">
+                      <View className="flex-1 pr-3">
+                        <View className="flex-row items-center gap-2">
+                          <Text className="text-white text-xs font-extrabold">
+                            {doc.title}
+                          </Text>
+                          {doc.optional && (
+                            <Text className="text-[10px] font-bold text-slate-400">
+                              (Optional)
+                            </Text>
+                          )}
+                        </View>
+                        <Text className="text-slate-400 text-[10px] mt-0.5">
+                          {doc.subtitle}
+                        </Text>
+                      </View>
+
+                      <TouchableOpacity
+                        onPress={() => handlePickKycDoc(doc.field)}
+                        activeOpacity={0.8}
+                        className="px-3 py-1.5 rounded-xl bg-[#E11D48]/15 border border-[#E11D48]/40"
+                      >
+                        <Text className="text-[#E11D48] text-[11px] font-extrabold">
+                          {displayUri ? "Replace" : "Upload"}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+
+                    {displayUri ? (
+                      <View className="mt-2.5 overflow-hidden rounded-xl border border-slate-800">
+                        <Image
+                          source={{ uri: displayUri }}
+                          className="h-24 w-full"
+                          resizeMode="cover"
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </ScrollView>
+
+            <TouchableOpacity
+              activeOpacity={0.85}
+              disabled={isSavingKyc}
+              onPress={handleSaveKycDocs}
+              className="h-13 py-3.5 rounded-2xl bg-[#E11D48] items-center justify-center flex-row"
+            >
+              {isSavingKyc ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text className="text-white text-xs font-black">
+                  Save & Submit Documents
+                </Text>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
       </Modal>
     </View>
   );
