@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   View,
   Text,
@@ -13,7 +13,9 @@ import {
   Platform,
   Linking,
   Clipboard,
+  AppState,
 } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import axiosInstance from "../api/client";
@@ -22,7 +24,7 @@ type Props = {
   onBack?: () => void;
 };
 
-type TopupMethod = "OPAY" | "TRANSFER" | "BANK_CONNECT";
+type TopupMethod = "TRANSFER" | "BANK_CONNECT";
 
 interface WalletPayload {
   balance: string;
@@ -34,6 +36,8 @@ interface WalletPayload {
   can_accept_orders: boolean;
 }
 
+const PENDING_TOPUP_REF_KEY = "@codaexpress:pending_topup_reference";
+
 const METHOD_OPTIONS: {
   key: TopupMethod;
   title: string;
@@ -41,13 +45,6 @@ const METHOD_OPTIONS: {
   icon: keyof typeof Ionicons.glyphMap;
   accent: string;
 }[] = [
-  {
-    key: "OPAY",
-    title: "OPay",
-    subtitle: "Instant OPay or quick mobile wallet checkout",
-    icon: "phone-portrait-outline",
-    accent: "#10B981",
-  },
   {
     key: "TRANSFER",
     title: "Bank Transfer",
@@ -71,6 +68,12 @@ function formatNaira(val: string | number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+}
+
+function normalizeSavedMethod(raw: unknown): TopupMethod | null {
+  if (raw === "TRANSFER" || raw === "BANK_CONNECT") return raw;
+  if (raw === "OPAY") return "TRANSFER";
+  return null;
 }
 
 export default function WalletScreen({ onBack = () => {} }: Props) {
@@ -97,7 +100,23 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
   const [pendingReference, setPendingReference] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const appStateRef = useRef(AppState.currentState);
+  const verifyingRef = useRef(false);
+
   const virtualAccount = "9012345678";
+
+  const persistPendingReference = useCallback(async (refVal: string | null) => {
+    setPendingReference(refVal);
+    try {
+      if (refVal) {
+        await AsyncStorage.setItem(PENDING_TOPUP_REF_KEY, refVal);
+      } else {
+        await AsyncStorage.removeItem(PENDING_TOPUP_REF_KEY);
+      }
+    } catch (err) {
+      console.log("Failed to persist pending reference:", err);
+    }
+  }, []);
 
   const fetchWallet = useCallback(async (pullRefresh = false) => {
     if (pullRefresh) {
@@ -107,9 +126,9 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
     }
 
     try {
-      const res = await axiosInstance.get("orders/wallet/");
+      const res = await axiosInstance.get("orders/wallet/", { timeout: 10000 });
       const data = res.data || {};
-      const savedMethod: TopupMethod | null = data.preferred_topup_method || null;
+      const savedMethod = normalizeSavedMethod(data.preferred_topup_method);
 
       setWallet({
         balance: String(data.balance ?? "0.00"),
@@ -133,9 +152,105 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
     }
   }, []);
 
+  const verifyReference = useCallback(
+    async (reference: string, silentIfUnpaid = false) => {
+      if (!reference || verifyingRef.current) return;
+      verifyingRef.current = true;
+      setIsProcessingPaystack(true);
+
+      try {
+        const verifyRes = await axiosInstance.post(
+          "orders/wallet/topup/verify/",
+          { reference },
+          { timeout: 12000 }
+        );
+        await persistPendingReference(null);
+        await fetchWallet(false);
+        const credited = verifyRes.data?.credited_amount ?? 0;
+        Alert.alert(
+          "Wallet Funded",
+          `${formatNaira(credited)} has been added to your CodaExpress rider wallet.`
+        );
+      } catch (err: any) {
+        if (err?.response?.status === 404) {
+          await persistPendingReference(null);
+        }
+        const msg =
+          err?.response?.data?.error ||
+          err?.response?.data?.detail ||
+          "Payment not verified yet. If you completed payment, tap Verify again.";
+        await fetchWallet(false);
+        if (!silentIfUnpaid) {
+          Alert.alert("Verification Status", msg);
+        }
+      } finally {
+        verifyingRef.current = false;
+        setIsProcessingPaystack(false);
+      }
+    },
+    [fetchWallet, persistPendingReference]
+  );
+
   useEffect(() => {
+    let active = true;
     fetchWallet(false);
-  }, [fetchWallet]);
+
+    (async () => {
+      try {
+        const savedRef = await AsyncStorage.getItem(PENDING_TOPUP_REF_KEY);
+        if (!active || !savedRef) return;
+        setPendingReference(savedRef);
+        await verifyReference(savedRef, true);
+      } catch (err) {
+        console.log("Failed to read saved topup reference:", err);
+      }
+    })();
+
+    const guard = setTimeout(() => {
+      if (active) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+    }, 8000);
+
+    return () => {
+      active = false;
+      clearTimeout(guard);
+    };
+  }, [fetchWallet, verifyReference]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", async (nextAppState) => {
+      const prevState = appStateRef.current;
+      appStateRef.current = nextAppState;
+
+      const returningToForeground =
+        (prevState === "background" || prevState === "inactive") &&
+        nextAppState === "active";
+
+      if (!returningToForeground || verifyingRef.current) return;
+
+      let refToCheck = pendingReference;
+      if (!refToCheck) {
+        try {
+          refToCheck = await AsyncStorage.getItem(PENDING_TOPUP_REF_KEY);
+          if (refToCheck) {
+            setPendingReference(refToCheck);
+          }
+        } catch (err) {
+          console.log("Failed to read pending reference on AppState:", err);
+        }
+      }
+
+      if (refToCheck && !verifyingRef.current) {
+        verifyReference(refToCheck, true);
+      }
+    });
+
+    return () => {
+      subscription.remove();
+    };
+  }, [pendingReference, verifyReference]);
 
   const savePreferredMethod = async (method: TopupMethod) => {
     setSelectedMethod(method);
@@ -144,7 +259,11 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
     setTopUpModal(true);
 
     try {
-      await axiosInstance.post("orders/wallet/topup/method/", { method });
+      await axiosInstance.post(
+        "orders/wallet/topup/method/",
+        { method },
+        { timeout: 10000 }
+      );
     } catch (err) {
       console.log("Failed to persist top-up method:", err);
     }
@@ -162,34 +281,6 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
     setTopUpModal(false);
     setMethodModal(true);
   };
-
-  const verifyReference = useCallback(
-    async (reference: string) => {
-      setIsProcessingPaystack(true);
-      try {
-        const verifyRes = await axiosInstance.post("orders/wallet/topup/verify/", {
-          reference,
-        });
-        setPendingReference(null);
-        await fetchWallet(false);
-        const credited = verifyRes.data?.credited_amount ?? 0;
-        Alert.alert(
-          "Wallet Funded",
-          `${formatNaira(credited)} has been added to your CodaExpress rider wallet.`
-        );
-      } catch (err: any) {
-        const msg =
-          err?.response?.data?.error ||
-          err?.response?.data?.detail ||
-          "Payment not verified yet. If you completed payment, tap Verify Payment again.";
-        await fetchWallet(false);
-        Alert.alert("Verification Status", msg);
-      } finally {
-        setIsProcessingPaystack(false);
-      }
-    },
-    [fetchWallet]
-  );
 
   const handleCopyAccount = () => {
     Clipboard.setString(virtualAccount);
@@ -209,10 +300,14 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
 
     setIsProcessingPaystack(true);
     try {
-      const initRes = await axiosInstance.post("orders/wallet/topup/init/", {
-        amount: numericAmount,
-        method: selectedMethod || "BANK_CONNECT",
-      });
+      const initRes = await axiosInstance.post(
+        "orders/wallet/topup/init/",
+        {
+          amount: numericAmount,
+          method: selectedMethod || "BANK_CONNECT",
+        },
+        { timeout: 12000 }
+      );
 
       const { authorization_url, reference } = initRes.data || {};
       if (!authorization_url || !reference) {
@@ -220,7 +315,7 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
         return;
       }
 
-      setPendingReference(reference);
+      await persistPendingReference(String(reference));
       setTopUpModal(false);
 
       const canOpen = await Linking.canOpenURL(authorization_url);
@@ -294,11 +389,11 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
                 Checkout In Progress
               </Text>
               <Text className="text-slate-300 text-[11px] mt-1 leading-4">
-                Completed your payment? Verify now to update your wallet balance.
+                Verifies automatically when you return or reopen. Tap Verify to retry now.
               </Text>
             </View>
             <TouchableOpacity
-              onPress={() => verifyReference(pendingReference)}
+              onPress={() => verifyReference(pendingReference, false)}
               disabled={isProcessingPaystack}
               className="bg-amber-400 px-4 py-2.5 rounded-2xl"
               activeOpacity={0.85}
@@ -541,7 +636,7 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
         </View>
       </Modal>
 
-      {/* AMOUNT & PAYSTACK MODAL */}
+{/* AMOUNT & PAYSTACK MODAL */}
       <Modal
         visible={topUpModal}
         animationType="slide"
@@ -549,79 +644,84 @@ export default function WalletScreen({ onBack = () => {} }: Props) {
         onRequestClose={() => setTopUpModal(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
           className="flex-1 bg-[#030712CC] justify-end"
         >
           <View
             className="bg-[#090E18] rounded-t-[32px] border-t border-slate-800 p-5"
-            style={{ paddingBottom: Math.max(insets.bottom + 10, 20) }}
+            style={{ paddingBottom: Math.max(insets.bottom + 18, 24) }}
           >
-            <View className="w-12 h-1.5 rounded-full bg-slate-700 self-center mb-4" />
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <View className="w-12 h-1.5 rounded-full bg-slate-700 self-center mb-4" />
 
-            <View className="flex-row items-center justify-between mb-1">
-              <Text className="text-white text-lg font-black">Fund Wallet</Text>
-              <TouchableOpacity
-                onPress={handleChangeMethod}
-                className="bg-[#142238] border border-sky-500/30 px-3 py-1 rounded-xl"
-              >
-                <Text className="text-sky-400 text-xs font-extrabold">Change</Text>
-              </TouchableOpacity>
-            </View>
-
-            <Text className="text-slate-400 text-xs mb-4">
-              Via {activeMethodMeta ? activeMethodMeta.title : "Paystack"} • Minimum ₦100
-            </Text>
-
-            <View className="bg-[#101A2B] border border-slate-800 rounded-2xl p-4 mb-4">
-              <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
-                Amount (₦)
-              </Text>
-              <TextInput
-                value={topUpAmount}
-                onChangeText={setTopUpAmount}
-                keyboardType="numeric"
-                className="text-white text-3xl font-black"
-                placeholder="2000"
-                placeholderTextColor="#64748B"
-              />
-            </View>
-
-            <View className="flex-row gap-2 mb-5">
-              {["1000", "2000", "5000", "10000"].map((amt) => (
+              <View className="flex-row items-center justify-between mb-1">
+                <Text className="text-white text-lg font-black">Fund Wallet</Text>
                 <TouchableOpacity
-                  key={amt}
-                  onPress={() => setTopUpAmount(amt)}
-                  className={`flex-1 py-2.5 rounded-xl border items-center ${
-                    topUpAmount === amt
-                      ? "bg-[#E11D48]/20 border-[#E11D48]"
-                      : "bg-[#101A2B] border-slate-800"
-                  }`}
+                  onPress={handleChangeMethod}
+                  className="bg-[#142238] border border-sky-500/30 px-3 py-1 rounded-xl"
                 >
-                  <Text className="text-white text-xs font-bold">
-                    ₦{parseInt(amt, 10).toLocaleString()}
+                  <Text className="text-sky-400 text-xs font-extrabold">Change</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text className="text-slate-400 text-xs mb-4">
+                Via {activeMethodMeta ? activeMethodMeta.title : "Paystack"} • Minimum ₦100
+              </Text>
+
+              <View className="bg-[#101A2B] border border-slate-800 rounded-2xl p-4 mb-4">
+                <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                  Amount (₦)
+                </Text>
+                <TextInput
+                  value={topUpAmount}
+                  onChangeText={setTopUpAmount}
+                  keyboardType="numeric"
+                  className="text-white text-3xl font-black"
+                  placeholder="2000"
+                  placeholderTextColor="#64748B"
+                />
+              </View>
+
+              <View className="flex-row gap-2 mb-5">
+                {["1000", "2000", "5000", "10000"].map((amt) => (
+                  <TouchableOpacity
+                    key={amt}
+                    onPress={() => setTopUpAmount(amt)}
+                    className={`flex-1 py-2.5 rounded-xl border items-center ${
+                      topUpAmount === amt
+                        ? "bg-[#E11D48]/20 border-[#E11D48]"
+                        : "bg-[#101A2B] border-slate-800"
+                    }`}
+                  >
+                    <Text className="text-white text-xs font-bold">
+                      ₦{parseInt(amt, 10).toLocaleString()}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <View className="flex-row gap-3">
+                <TouchableOpacity
+                  onPress={() => setTopUpModal(false)}
+                  className="flex-1 bg-[#101A2B] border border-slate-800 py-3.5 rounded-2xl items-center"
+                >
+                  <Text className="text-slate-400 font-bold text-xs">Cancel</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={handlePaystackTopUp}
+                  disabled={isProcessingPaystack}
+                  className="flex-1 bg-[#E11D48] py-3.5 rounded-2xl items-center"
+                >
+                  <Text className="text-white font-black text-xs">
+                    {isProcessingPaystack ? "Starting..." : "Continue to Pay"}
                   </Text>
                 </TouchableOpacity>
-              ))}
-            </View>
-
-            <View className="flex-row gap-3">
-              <TouchableOpacity
-                onPress={() => setTopUpModal(false)}
-                className="flex-1 bg-[#101A2B] border border-slate-800 py-3.5 rounded-2xl items-center"
-              >
-                <Text className="text-slate-400 font-bold text-xs">Cancel</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                onPress={handlePaystackTopUp}
-                disabled={isProcessingPaystack}
-                className="flex-1 bg-[#E11D48] py-3.5 rounded-2xl items-center"
-              >
-                <Text className="text-white font-black text-xs">
-                  {isProcessingPaystack ? "Starting..." : "Continue to Pay"}
-                </Text>
-              </TouchableOpacity>
-            </View>
+              </View>
+            </ScrollView>
           </View>
         </KeyboardAvoidingView>
       </Modal>

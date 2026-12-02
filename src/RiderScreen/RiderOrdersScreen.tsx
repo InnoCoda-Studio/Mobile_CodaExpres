@@ -1,13 +1,16 @@
-import React, { useState } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   View,
   Text,
   ScrollView,
   TouchableOpacity,
   TextInput,
+  RefreshControl,
+  ActivityIndicator,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import axiosInstance from "../api/client";
 
 type Props = {
   onBack?: () => void;
@@ -20,79 +23,120 @@ interface OrderItem {
   dropoff: string;
   distance: string;
   earnings: string;
+  earningsNumeric: number;
   packageType: string;
-  status: "completed" | "cancelled";
+  status: "completed" | "cancelled" | "active";
   date: string;
   time: string;
 }
 
-const mockOrders: OrderItem[] = [
-  {
-    id: "CDX-94821",
-    pickup: "Bola Matanmi St, Lekki Phase 1",
-    dropoff: "Royal Garden Estate, Ajah",
-    distance: "4.2 km",
-    earnings: "₦2,600",
-    packageType: "Documents & Laptop Box",
-    status: "completed",
-    date: "Today",
-    time: "11:15 AM",
-  },
-  {
-    id: "CDX-94102",
-    pickup: "Admiralty Way, Lekki Phase 1",
-    dropoff: "VGC Gate 3, Lekki-Epe Expressway",
-    distance: "6.8 km",
-    earnings: "₦3,800",
-    packageType: "E-Commerce Gadget",
-    status: "completed",
-    date: "Today",
-    time: "9:30 AM",
-  },
-  {
-    id: "CDX-93884",
-    pickup: "Freedom Way, Lekki",
-    dropoff: "Ikota Shopping Complex",
-    distance: "3.5 km",
-    earnings: "₦2,100",
-    packageType: "Clothing / Fashion Bag",
-    status: "completed",
-    date: "Yesterday",
-    time: "4:15 PM",
-  },
-  {
-    id: "CDX-93210",
-    pickup: "Marwa Bus Stop, Lekki",
-    dropoff: "Agungi, Lekki",
-    distance: "2.1 km",
-    earnings: "₦1,500",
-    packageType: "Food Tray",
-    status: "cancelled",
-    date: "Yesterday",
-    time: "1:20 PM",
-  },
-];
+function parseAmount(raw: unknown): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw === "string") {
+    const num = parseFloat(raw.replace(/[^\d.]/g, ""));
+    return Number.isNaN(num) ? 0 : num;
+  }
+  return 0;
+}
+
+function formatNaira(amount: number): string {
+  return `₦${amount.toLocaleString("en-NG", {
+    maximumFractionDigits: 0,
+  })}`;
+}
+
+function normalizeStatus(rawStatus: unknown): "completed" | "cancelled" | "active" {
+  const s = String(rawStatus || "").toLowerCase();
+  if (s === "completed" || s === "delivered") return "completed";
+  if (s === "cancelled" || s === "canceled" || s === "failed") return "cancelled";
+  return "active";
+}
+
+function mapApiOrder(item: any): OrderItem {
+  const earned = parseAmount(
+    item?.rider_earning ?? item?.earnings ?? item?.payout ?? item?.total_amount ?? 0
+  );
+  const distVal = item?.distance_km ?? item?.distance;
+  const distanceLabel =
+    typeof distVal === "number"
+      ? `${distVal.toFixed(1)} km`
+      : distVal
+      ? String(distVal)
+      : "—";
+
+  return {
+    id: String(item?.reference || item?.order_code || item?.id || "CDX-000"),
+    pickup: String(item?.pickup_address || item?.pickup || "Pickup location"),
+    dropoff: String(item?.dropoff_address || item?.dropoff || "Dropoff location"),
+    distance: distanceLabel,
+    earnings: formatNaira(earned),
+    earningsNumeric: earned,
+    packageType: String(item?.package_type || item?.packageType || "Parcel Delivery"),
+    status: normalizeStatus(item?.status),
+    date: String(item?.date || "Recent"),
+    time: String(item?.time || ""),
+  };
+}
 
 export default function RiderOrdersScreen({
   onBack = () => {},
   onSelectOrder = () => {},
 }: Props) {
   const insets = useSafeAreaInsets();
+  const [orders, setOrders] = useState<OrderItem[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [filter, setFilter] = useState<"all" | "completed" | "cancelled">("all");
   const [searchQuery, setSearchQuery] = useState("");
 
-  const filteredOrders = mockOrders.filter((order) => {
+  const fetchOrders = useCallback(async (pullRefresh = false) => {
+    if (pullRefresh) {
+      setIsRefreshing(true);
+    } else {
+      setIsLoading(true);
+    }
+
+    try {
+      // Update this path if your Django rider order history endpoint uses a different route
+      const res = await axiosInstance.get("orders/rider/history/", { timeout: 10000 });
+      const rawList = Array.isArray(res.data)
+        ? res.data
+        : Array.isArray(res.data?.results)
+        ? res.data.results
+        : Array.isArray(res.data?.orders)
+        ? res.data.orders
+        : [];
+      setOrders(rawList.map(mapApiOrder));
+    } catch (err: any) {
+      console.log("Failed to load rider orders:", err?.response?.data || err?.message || err);
+    } finally {
+      setIsLoading(false);
+      setIsRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchOrders(false);
+  }, [fetchOrders]);
+
+  const filteredOrders = orders.filter((order) => {
     const matchesFilter = filter === "all" || order.status === filter;
+    const q = searchQuery.trim().toLowerCase();
     const matchesSearch =
-      order.id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      order.pickup.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      order.dropoff.toLowerCase().includes(searchQuery.toLowerCase());
+      !q ||
+      order.id.toLowerCase().includes(q) ||
+      order.pickup.toLowerCase().includes(q) ||
+      order.dropoff.toLowerCase().includes(q) ||
+      order.packageType.toLowerCase().includes(q);
     return matchesFilter && matchesSearch;
   });
 
-  const totalCompletedEarnings = mockOrders
-    .filter((o) => o.status === "completed")
-    .reduce((sum, o) => sum + parseInt(o.earnings.replace(/[^\d]/g, ""), 10), 0);
+  const completedOrders = orders.filter((o) => o.status === "completed");
+  const cancelledOrders = orders.filter((o) => o.status === "cancelled");
+  const totalCompletedEarnings = completedOrders.reduce(
+    (sum, o) => sum + o.earningsNumeric,
+    0
+  );
 
   return (
     <View className="flex-1 bg-[#06090F]" style={{ paddingTop: insets.top }}>
@@ -108,13 +152,24 @@ export default function RiderOrdersScreen({
 
         <Text className="text-white text-base font-black">My Delivery Runs</Text>
 
-        <View className="w-10 h-10 rounded-2xl bg-[#E11D48]/10 border border-[#E11D48]/30 items-center justify-center">
-          <Ionicons name="receipt-outline" size={20} color="#E11D48" />
-        </View>
+        <TouchableOpacity
+          onPress={() => fetchOrders(true)}
+          className="w-10 h-10 rounded-2xl bg-[#E11D48]/10 border border-[#E11D48]/30 items-center justify-center"
+          activeOpacity={0.8}
+        >
+          <Ionicons name="refresh-outline" size={20} color="#E11D48" />
+        </TouchableOpacity>
       </View>
 
       <ScrollView
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={() => fetchOrders(true)}
+            tintColor="#E11D48"
+          />
+        }
         contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: 40 }}
       >
         {/* SUMMARY CARD */}
@@ -123,21 +178,21 @@ export default function RiderOrdersScreen({
             Total Earnings (Completed Runs)
           </Text>
           <Text className="text-emerald-400 text-3xl font-black mb-4">
-            ₦{totalCompletedEarnings.toLocaleString()}
+            {formatNaira(totalCompletedEarnings)}
           </Text>
 
           <View className="flex-row gap-3">
             <View className="flex-1 bg-[#090D16] border border-slate-800 p-3.5 rounded-2xl">
               <Text className="text-slate-400 text-[10px] font-bold uppercase">Completed</Text>
               <Text className="text-white text-base font-black mt-0.5">
-                {mockOrders.filter((o) => o.status === "completed").length} Runs
+                {completedOrders.length} Runs
               </Text>
             </View>
 
             <View className="flex-1 bg-[#090D16] border border-slate-800 p-3.5 rounded-2xl">
               <Text className="text-slate-400 text-[10px] font-bold uppercase">Cancelled</Text>
               <Text className="text-rose-400 text-base font-black mt-0.5">
-                {mockOrders.filter((o) => o.status === "cancelled").length} Runs
+                {cancelledOrders.length} Runs
               </Text>
             </View>
           </View>
@@ -184,10 +239,19 @@ export default function RiderOrdersScreen({
         </View>
 
         {/* ORDER LIST */}
-        {filteredOrders.length === 0 ? (
+        {isLoading && orders.length === 0 ? (
+          <View className="py-16 items-center justify-center">
+            <ActivityIndicator size="large" color="#E11D48" />
+            <Text className="text-slate-400 text-xs font-semibold mt-3">
+              Loading delivery runs...
+            </Text>
+          </View>
+        ) : filteredOrders.length === 0 ? (
           <View className="py-16 items-center">
             <Ionicons name="receipt-outline" size={48} color="#334155" />
-            <Text className="text-slate-400 text-sm font-bold mt-3">No delivery runs found</Text>
+            <Text className="text-slate-400 text-sm font-bold mt-3">
+              No delivery runs found
+            </Text>
           </View>
         ) : (
           filteredOrders.map((order) => (
@@ -201,19 +265,27 @@ export default function RiderOrdersScreen({
                 <View className="flex-row items-center gap-2">
                   <Text className="text-white text-xs font-black">#{order.id}</Text>
                   <Text className="text-slate-500 text-xs">•</Text>
-                  <Text className="text-slate-400 text-xs">{order.date}, {order.time}</Text>
+                  <Text className="text-slate-400 text-xs">
+                    {order.time ? `${order.date}, ${order.time}` : order.date}
+                  </Text>
                 </View>
 
                 <View
                   className={`px-2.5 py-1 rounded-full border ${
                     order.status === "completed"
                       ? "bg-emerald-500/10 border-emerald-500/30"
-                      : "bg-rose-500/10 border-rose-500/30"
+                      : order.status === "cancelled"
+                      ? "bg-rose-500/10 border-rose-500/30"
+                      : "bg-sky-500/10 border-sky-500/30"
                   }`}
                 >
                   <Text
                     className={`text-[10px] font-black uppercase ${
-                      order.status === "completed" ? "text-emerald-400" : "text-rose-400"
+                      order.status === "completed"
+                        ? "text-emerald-400"
+                        : order.status === "cancelled"
+                        ? "text-rose-400"
+                        : "text-sky-400"
                     }`}
                   >
                     {order.status}

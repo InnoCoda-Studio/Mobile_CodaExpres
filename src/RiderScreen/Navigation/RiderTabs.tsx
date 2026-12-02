@@ -29,6 +29,7 @@ export default function RiderTabs({
   onLogout,
 }: RiderTabsProps) {
   const insets = useSafeAreaInsets();
+  const rootNav = navigation;
 
   return (
     <Tab.Navigator
@@ -39,7 +40,6 @@ export default function RiderTabs({
         tabBarStyle: {
           backgroundColor: "#090D16",
           borderTopColor: "#1E293B",
-          // Dynamically add safe area bottom inset so it never hides behind the phone bar
           height: 60 + (insets.bottom > 0 ? insets.bottom : 8),
           paddingBottom: insets.bottom > 0 ? insets.bottom : 8,
           paddingTop: 8,
@@ -69,7 +69,7 @@ export default function RiderTabs({
               if (tab === "wallet") props.navigation.navigate("RiderWallet");
             }}
             onSimulateIncomingOrder={(orderPayload) => {
-              (navigation || props.navigation).navigate("ActiveOrderTracker", {
+              (rootNav || props.navigation).navigate("ActiveOrderTracker", {
                 order: orderPayload,
               });
             }}
@@ -79,25 +79,42 @@ export default function RiderTabs({
 
       <Tab.Screen
         name="RiderOrders"
-        component={RiderOrdersScreen}
         options={{
           title: "Deliveries",
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="receipt" size={size} color={color} />
           ),
         }}
-      />
+      >
+        {(props) => (
+          <RiderOrdersScreen
+            {...props}
+            onBack={() => props.navigation.navigate("RiderHome")}
+            onSelectOrder={(order) => {
+              (rootNav || props.navigation).navigate("ActiveOrderTracker", {
+                order,
+              });
+            }}
+          />
+        )}
+      </Tab.Screen>
 
       <Tab.Screen
         name="RiderWallet"
-        component={RiderWalletScreen}
         options={{
           title: "Wallet",
           tabBarIcon: ({ color, size }) => (
             <Ionicons name="wallet" size={size} color={color} />
           ),
         }}
-      />
+      >
+        {(props) => (
+          <RiderWalletScreen
+            {...props}
+            onBack={() => props.navigation.navigate("RiderHome")}
+          />
+        )}
+      </Tab.Screen>
 
       <Tab.Screen
         name="RiderProfile"
