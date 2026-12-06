@@ -83,7 +83,8 @@ function isOrderAcceptedByRider(item: any): boolean {
 function parseAmount(raw: unknown): number {
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
   if (typeof raw === "string") {
-    const num = parseFloat(raw.replace(/[^\d.]/g, ""));
+    const cleaned = raw.replace(/[^0-9.-]/g, "");
+    const num = parseFloat(cleaned);
     return Number.isNaN(num) ? 0 : num;
   }
   return 0;
@@ -95,7 +96,26 @@ function formatNaira(amount: number): string {
   })}`;
 }
 
-function normalizeStatus(rawStatus: unknown): "completed" | "cancelled" | "active" {
+function formatDistance(raw: unknown): string {
+  if (typeof raw === "number") {
+    return raw > 0 ? `${raw.toFixed(1)} km` : "—";
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    const num = parseFloat(trimmed.replace(/[^0-9.-]/g, ""));
+    if (!Number.isNaN(num) && num > 0) {
+      return trimmed.toLowerCase().includes("km")
+        ? trimmed
+        : `${num.toFixed(1)} km`;
+    }
+    return trimmed.toLowerCase().includes("km") ? trimmed : "—";
+  }
+  return "—";
+}
+
+function normalizeStatus(
+  rawStatus: unknown
+): "completed" | "cancelled" | "active" {
   const s = String(rawStatus || "").toLowerCase();
   if (s === "completed" || s === "delivered") return "completed";
   if (s === "cancelled" || s === "canceled" || s === "failed") return "cancelled";
@@ -104,15 +124,36 @@ function normalizeStatus(rawStatus: unknown): "completed" | "cancelled" | "activ
 
 function mapApiOrder(item: any): OrderItem {
   const earned = parseAmount(
-    item?.rider_earning ?? item?.earnings ?? item?.payout ?? item?.total_amount ?? 0
+    item?.final_earnings ??
+      item?.dynamic_earnings ??
+      item?.base_earnings ??
+      item?.rider_earning ??
+      item?.earnings ??
+      item?.payout ??
+      item?.total_amount ??
+      0
   );
-  const distVal = item?.distance_km ?? item?.distance;
-  const distanceLabel =
-    typeof distVal === "number"
-      ? `${distVal.toFixed(1)} km`
-      : distVal
-      ? String(distVal)
-      : "—";
+
+  const distVal = item?.distance_km ?? item?.distance ?? item?.total_distance;
+  const distanceLabel = formatDistance(distVal);
+
+  let dateStr = String(item?.date || "").trim();
+  let timeStr = String(item?.time || "").trim();
+  if (!dateStr && item?.created_at) {
+    const dt = new Date(item.created_at);
+    if (!Number.isNaN(dt.getTime())) {
+      dateStr = dt.toLocaleDateString("en-NG", {
+        day: "numeric",
+        month: "short",
+      });
+      if (!timeStr) {
+        timeStr = dt.toLocaleTimeString("en-NG", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+      }
+    }
+  }
 
   return {
     id: String(item?.reference || item?.order_code || item?.id || "CDX-000"),
@@ -121,12 +162,15 @@ function mapApiOrder(item: any): OrderItem {
     distance: distanceLabel,
     earnings: formatNaira(earned),
     earningsNumeric: earned,
-    packageType: String(item?.package_type || item?.packageType || "Parcel Delivery"),
+    packageType: String(
+      item?.package_type || item?.packageType || "Parcel Delivery"
+    ),
     status: normalizeStatus(item?.status),
-    date: String(item?.date || "Recent"),
-    time: String(item?.time || ""),
+    date: dateStr || "Recent",
+    time: timeStr,
   };
 }
+
 
 export default function RiderOrdersScreen({
   onBack = () => {},
