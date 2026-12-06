@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import {
   View,
   Text,
@@ -6,51 +6,101 @@ import {
   Image,
   StatusBar,
   ActivityIndicator,
+  AppState,
 } from "react-native";
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { SafeAreaView } from "react-native-safe-area-context";
-import axiosInstance from "../api/client"; // Your configured Axios instance
+import axiosInstance from "../api/client";
+
+type VerificationState =
+  | "INCOMPLETE"
+  | "UNDER_REVIEW"
+  | "NEEDS_CORRECTION"
+  | "APPROVED"
+  | "REJECTED";
 
 interface UnderReviewProps {
   onNext: () => void;
   onBack?: () => void;
   onReupload?: () => void;
+  onSwitchToCustomer?: () => void;
 }
 
 export default function UnderReview({
   onNext,
   onBack,
   onReupload,
+  onSwitchToCustomer,
 }: UnderReviewProps) {
-  const [status, setStatus] = useState<"UNDER_REVIEW" | "APPROVED" | "REJECTED">("UNDER_REVIEW");
-  const [rejectionReason, setRejectionReason] = useState<string>("");
+  const [status, setStatus] = useState<VerificationState>("UNDER_REVIEW");
+  const [adminFeedback, setAdminFeedback] = useState<string>("");
   const [isChecking, setIsChecking] = useState<boolean>(false);
 
+  const busyRef = useRef(false);
+  const appStateRef = useRef(AppState.currentState);
+
+  const fetchVerificationStatus = useCallback(
+    async (silent = false) => {
+      if (busyRef.current) return;
+      busyRef.current = true;
+      if (!silent) setIsChecking(true);
+
+      try {
+        const res = await axiosInstance.get("auth/riders/onboarding/", {
+          timeout: 10000,
+        });
+        const data = res.data || {};
+        const currentStatus: VerificationState =
+          data.verification_status || "UNDER_REVIEW";
+
+        setStatus(currentStatus);
+
+        const note = data.admin_note || data.rejection_reason || "";
+        setAdminFeedback(String(note));
+
+        if (currentStatus === "APPROVED") {
+          onNext();
+        }
+      } catch (error) {
+        if (!silent) {
+          console.error("Failed to fetch verification status:", error);
+        }
+      } finally {
+        busyRef.current = false;
+        if (!silent) setIsChecking(false);
+      }
+    },
+    [onNext]
+  );
+
   useEffect(() => {
-    fetchVerificationStatus();
-  }, []);
+    fetchVerificationStatus(false);
 
-  const fetchVerificationStatus = async () => {
-    setIsChecking(true);
-    try {
-      // Calls your Django backend onboarding endpoint
-      const res = await axiosInstance.get("/auth/riders/onboarding/");
-      const currentStatus = res.data.verification_status || "UNDER_REVIEW";
+    // Auto-check every 15s while waiting on this screen
+    const interval = setInterval(() => {
+      fetchVerificationStatus(true);
+    }, 15000);
 
-      setStatus(currentStatus);
-      if (res.data.rejection_reason) {
-        setRejectionReason(res.data.rejection_reason);
+    // Re-check immediately when rider returns to the app
+    const sub = AppState.addEventListener("change", (nextState) => {
+      const prev = appStateRef.current;
+      appStateRef.current = nextState;
+
+      if (
+        (prev === "background" || prev === "inactive") &&
+        nextState === "active"
+      ) {
+        fetchVerificationStatus(true);
       }
+    });
 
-      if (currentStatus === "APPROVED") {
-        onNext(); // Transition to Active Order Dashboard
-      }
-    } catch (error) {
-      console.error("Failed to fetch verification status:", error);
-    } finally {
-      setIsChecking(false);
-    }
-  };
+    return () => {
+      clearInterval(interval);
+      sub.remove();
+    };
+  }, [fetchVerificationStatus]);
+
+  const needsAction = status === "REJECTED" || status === "NEEDS_CORRECTION";
 
   return (
     <SafeAreaView className="flex-1 bg-[#F8FCFE]">
@@ -82,19 +132,26 @@ export default function UnderReview({
 
         {/* MAIN CONTENT */}
         <View className="flex-1 items-center justify-center px-2">
-          {status === "REJECTED" ? (
+          {needsAction ? (
             <>
-              {/* REJECTED STATE */}
+              {/* REJECTED / NEEDS CORRECTION STATE */}
               <View className="w-[100px] h-[100px] rounded-full bg-[#FFEAEF] items-center justify-center mb-6">
-                <MaterialCommunityIcons name="file-cancel-outline" size={60} color="#FF4D6D" />
+                <MaterialCommunityIcons
+                  name="file-cancel-outline"
+                  size={60}
+                  color="#FF4D6D"
+                />
               </View>
 
               <Text className="text-[#001F3F] text-[18px] font-extrabold text-center">
-                Verification Unsuccessful
+                {status === "NEEDS_CORRECTION"
+                  ? "Document Correction Needed"
+                  : "Verification Unsuccessful"}
               </Text>
 
               <Text className="text-[#FF4D6D] text-[13px] leading-[20px] text-center mt-3 px-4">
-                {rejectionReason || "One or more documents were unclear or invalid. Please re-upload clear photos."}
+                {adminFeedback ||
+                  "One or more documents were unclear or invalid. Please re-upload clear photos."}
               </Text>
             </>
           ) : (
@@ -120,7 +177,8 @@ export default function UnderReview({
               </Text>
 
               <Text className="text-[#91A9C1] text-[13px] leading-[20px] text-center mt-2 px-2">
-                Our team is currently verifying your identity and vehicle details. We will notify you as soon as your account is activated.
+                Our team is currently verifying your identity and vehicle details.
+                We will unlock your dispatch dashboard as soon as your account is activated.
               </Text>
 
               {/* Visual Progress Steps */}
@@ -152,19 +210,21 @@ export default function UnderReview({
           )}
         </View>
 
-        {/* BOTTOM BUTTON */}
-        <View className="pb-10">
-          {status === "REJECTED" ? (
+        {/* BOTTOM BUTTONS */}
+        <View className="pb-8 gap-3">
+          {needsAction ? (
             <TouchableOpacity
               onPress={onReupload}
               activeOpacity={0.8}
               className="h-[46px] w-full rounded-[10px] bg-[#FF4D6D] items-center justify-center"
             >
-              <Text className="text-white text-[13px] font-bold">Re-upload Documents</Text>
+              <Text className="text-white text-[13px] font-bold">
+                Re-upload Documents
+              </Text>
             </TouchableOpacity>
           ) : (
             <TouchableOpacity
-              onPress={fetchVerificationStatus}
+              onPress={() => fetchVerificationStatus(false)}
               disabled={isChecking}
               activeOpacity={0.8}
               className="h-[46px] w-full rounded-[10px] border-[1.5px] border-[#8DE5F0] bg-white items-center justify-center flex-row"
@@ -176,6 +236,18 @@ export default function UnderReview({
                   Check Status Again
                 </Text>
               )}
+            </TouchableOpacity>
+          )}
+
+          {onSwitchToCustomer && (
+            <TouchableOpacity
+              onPress={onSwitchToCustomer}
+              activeOpacity={0.8}
+              className="h-[40px] w-full items-center justify-center"
+            >
+              <Text className="text-[#64748B] text-[12px] font-bold">
+                Switch to Customer Mode
+              </Text>
             </TouchableOpacity>
           )}
         </View>

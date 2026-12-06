@@ -1,10 +1,10 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { View, ActivityIndicator, Image, Text } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { SafeAreaProvider } from "react-native-safe-area-context";
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { NavigationContainer } from '@react-navigation/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import "./global.css";
+import './global.css';
 import axiosInstance from './src/api/client';
 
 // Screens
@@ -29,7 +29,7 @@ import UnderReview from './src/RiderUnboading/UnderReview';
 import ApplicationSubmitted from './src/RiderUnboading/ApplicationSubmitted';
 import NinVerification from './src/RiderUnboading/NinVerification';
 import CustomerTabs from './src/CustormerScreen/Navigation/CustomerTabs';
-import RiderStack from "./src/RiderScreen/Navigation/RiderStack";
+import RiderStack from './src/RiderScreen/Navigation/RiderStack';
 
 // Forgot Password Flow Screens
 import ForgotPasswordScreen from './src/screens/ForgotPasswordScreen';
@@ -63,228 +63,179 @@ type ScreenName =
   | 'CustomerTabs'
   | 'RiderStack';
 
+const INITIAL_RIDER_DATA = {
+  firstName: '',
+  lastName: '',
+  phone_number: '',
+  email: '',
+  residential_address: '',
+  nin_number: '',
+  nin_cardUri: '',
+  live_selfieUri: '',
+  vehicle_type: 'BICYCLE',
+  plate_number: '',
+  vehicle_make: '',
+  vehicle_model: '',
+  vehicle_year: '',
+  vehicle_color: '',
+  emergency_full_name: '',
+  emergency_phone_number: '',
+  emergency_relationship: '',
+  bank_name: '',
+  account_number: '',
+  account_name: '',
+};
+
 export default function App() {
   const [currentScreen, setCurrentScreen] = useState<ScreenName>('welcome');
   const [isBootstrapping, setIsBootstrapping] = useState(true);
 
-  // Central state for all rider onboarding data
-  const [riderData, setRiderData] = useState({
-    firstName: '',
-    lastName: '',
-    phone_number: '',
-    email: '',
-    residential_address: '',
-    nin_number: '',
-    nin_cardUri: '',
-    live_selfieUri: '',
-    vehicle_type: 'BICYCLE',
-    plate_number: '',
-    vehicle_make: '',
-    vehicle_model: '',
-    vehicle_year: '',
-    vehicle_color: '',
-    emergency_full_name: '',
-    emergency_phone_number: '',
-    emergency_relationship: '',
-    bank_name: '',
-    account_number: '',
-    account_name: '',
-  });
-
-  const updateRiderData = (fields: Partial<typeof riderData>) => {
-    setRiderData((prev) => ({ ...prev, ...fields }));
-  };
-
-  // Registration state
+  const [riderData, setRiderData] = useState(INITIAL_RIDER_DATA);
   const [phoneNumber, setPhoneNumber] = useState('');
 
-  // Password Recovery states
   const [resetPhoneNumber, setResetPhoneNumber] = useState('');
   const [resetEmail, setResetEmail] = useState('');
   const [resetOtpCode, setResetOtpCode] = useState('');
 
-  const getNextRiderScreen = (user: any): ScreenName => {
-  const rp = user?.rider_profile || {};
+  const updateRiderData = useCallback((fields: Partial<typeof INITIAL_RIDER_DATA>) => {
+    setRiderData((prev) => ({ ...prev, ...fields }));
+  }, []);
 
-  // Check if core KYC/onboarding fields are still missing
-  const hasBasicInfo = Boolean(rp?.residential_address);
-  const hasIdentity = Boolean(rp?.nin_number);
-  const hasEmergency = Boolean(rp?.emergency_full_name && rp?.emergency_phone_number);
-  const hasPayout = Boolean(rp?.bank_name && rp?.account_number);
+  const resolveRiderDestination = useCallback((user: any): ScreenName => {
+    const rp = user?.rider_profile || {};
+    const status = String(
+      rp?.verification_status || (rp?.is_approved ? 'APPROVED' : '')
+    ).toUpperCase();
 
-  if (!hasBasicInfo) return "onRiderInfo_1";
-  if (!hasIdentity) return "NinVerification";
-  if (!hasEmergency) return "EmergencyContact";
-  if (!hasPayout) return "PayoutInformation";
-
-  // Check backend approval status if your RiderProfile tracks it
-  const status = String(
-    rp?.verification_status || rp?.status || ""
-  ).toUpperCase();
-
-  if (status === "PENDING" || status === "UNDER_REVIEW" || status === "SUBMITTED") {
-    return "UnderReview";
-  }
-
-  return "RiderStack";
-};
-
- const restoreSession = useCallback(async (fallbackRole?: string) => {
-  setIsBootstrapping(true);
-  try {
-    const token = await AsyncStorage.getItem("access_token");
-    if (!token) {
-      setCurrentScreen("welcome");
-      return;
+    if (status === 'APPROVED') {
+      return 'RiderStack';
     }
 
-    const res = await axiosInstance.get("auth/users/me/");
-    const user = res.data;
-
-    if (user?.phone_number) {
-      setPhoneNumber(user.phone_number);
+    if (
+      status === 'UNDER_REVIEW' ||
+      status === 'NEEDS_CORRECTION' ||
+      status === 'REJECTED' ||
+      status === 'SUBMITTED'
+    ) {
+      return 'UnderReview';
     }
 
-    updateRiderData({
-      firstName: user?.first_name || "",
-      lastName: user?.last_name || "",
-      email: user?.email || "",
-      phone_number: user?.phone_number || "",
-      residential_address: user?.rider_profile?.residential_address || "",
-      nin_number: user?.rider_profile?.nin_number || "",
-      vehicle_type: user?.rider_profile?.vehicle_type || "BICYCLE",
-      plate_number: user?.rider_profile?.plate_number || "",
-      vehicle_make: user?.rider_profile?.vehicle_make || "",
-      vehicle_model: user?.rider_profile?.vehicle_model || "",
-      vehicle_year: user?.rider_profile?.vehicle_year || "",
-      vehicle_color: user?.rider_profile?.vehicle_color || "",
-      emergency_full_name: user?.rider_profile?.emergency_full_name || "",
-      emergency_phone_number: user?.rider_profile?.emergency_phone_number || "",
-      emergency_relationship: user?.rider_profile?.emergency_relationship || "",
-      bank_name: user?.rider_profile?.bank_name || "",
-      account_number: user?.rider_profile?.account_number || "",
-      account_name: user?.rider_profile?.account_name || "",
-    });
+    const hasBasicInfo = Boolean(rp?.residential_address);
+    const hasIdentity = Boolean(rp?.nin_number);
+    const hasEmergency = Boolean(
+      rp?.emergency_full_name && rp?.emergency_phone_number
+    );
+    const hasPayout = Boolean(rp?.bank_name && rp?.account_number);
 
-    const role = (user?.role || fallbackRole || "CUSTOMER").toUpperCase();
+    if (!hasBasicInfo) return 'onRiderInfo_1';
+    if (!hasIdentity) return 'NinVerification';
+    if (!hasEmergency) return 'EmergencyContact';
+    if (!hasPayout) return 'PayoutInformation';
 
-    if (role === "RIDER") {
-      setCurrentScreen(getNextRiderScreen(user));
-    } else {
-      setCurrentScreen("customerHome");
-    }
-  } catch (error: any) {
-    const statusCode = error?.response?.status;
-    if (statusCode === 401) {
-      await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
-      setCurrentScreen("welcome");
-    } else {
-      const token = await AsyncStorage.getItem("access_token");
-      if (token) {
-        const normalized = (fallbackRole || "").toUpperCase();
-        setCurrentScreen(normalized === "RIDER" ? "onRiderInfo_1" : "customerHome");
-      } else {
-        setCurrentScreen("welcome");
+    return 'UnderReview';
+  }, []);
+
+  const syncUserAndRiderState = useCallback(
+    (user: any) => {
+      if (user?.phone_number) {
+        setPhoneNumber(user.phone_number);
       }
-    }
-  } finally {
-    setIsBootstrapping(false);
-  }
-}, []);
 
+      const rp = user?.rider_profile || {};
+      updateRiderData({
+        firstName: user?.first_name || '',
+        lastName: user?.last_name || '',
+        email: user?.email || '',
+        phone_number: user?.phone_number || '',
+        residential_address: rp?.residential_address || '',
+        nin_number: rp?.nin_number || '',
+        vehicle_type: rp?.vehicle_type || 'BICYCLE',
+        plate_number: rp?.plate_number || '',
+        vehicle_make: rp?.vehicle_make || '',
+        vehicle_model: rp?.vehicle_model || '',
+        vehicle_year: rp?.vehicle_year ? String(rp.vehicle_year) : '',
+        vehicle_color: rp?.vehicle_color || '',
+        emergency_full_name: rp?.emergency_full_name || '',
+        emergency_phone_number: rp?.emergency_phone_number || '',
+        emergency_relationship: rp?.emergency_relationship || '',
+        bank_name: rp?.bank_name || '',
+        account_number: rp?.account_number || '',
+        account_name: rp?.account_name || '',
+      });
+    },
+    [updateRiderData]
+  );
+
+  const restoreSession = useCallback(
+    async (fallbackRole?: string) => {
+      setIsBootstrapping(true);
+      try {
+        const token = await AsyncStorage.getItem('access_token');
+        if (!token) {
+          setCurrentScreen('welcome');
+          return;
+        }
+
+        const res = await axiosInstance.get('auth/users/me/', { timeout: 10000 });
+        const user = res.data || {};
+        syncUserAndRiderState(user);
+
+        const role = String(user?.role || fallbackRole || 'CUSTOMER').toUpperCase();
+
+        if (role === 'RIDER') {
+          setCurrentScreen(resolveRiderDestination(user));
+        } else {
+          setCurrentScreen('customerHome');
+        }
+      } catch (error: any) {
+        const statusCode = error?.response?.status;
+        if (statusCode === 401) {
+          await AsyncStorage.multiRemove(['access_token', 'refresh_token']);
+          setCurrentScreen('welcome');
+        } else {
+          const token = await AsyncStorage.getItem('access_token');
+          if (token) {
+            const normalized = String(fallbackRole || '').toUpperCase();
+            setCurrentScreen(
+              normalized === 'RIDER' ? 'UnderReview' : 'customerHome'
+            );
+          } else {
+            setCurrentScreen('welcome');
+          }
+        }
+      } finally {
+        setIsBootstrapping(false);
+      }
+    },
+    [resolveRiderDestination, syncUserAndRiderState]
+  );
 
   const handleLogout = useCallback(async () => {
-  try {
-    await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
-  } catch (err) {
-    console.log("Logout cleanup error:", err);
-  }
-
-  setPhoneNumber("");
-  setRiderData({
-    firstName: "",
-    lastName: "",
-    phone_number: "",
-    email: "",
-    residential_address: "",
-    nin_number: "",
-    nin_cardUri: "",
-    live_selfieUri: "",
-    vehicle_type: "BICYCLE",
-    plate_number: "",
-    vehicle_make: "",
-    vehicle_model: "",
-    vehicle_year: "",
-    vehicle_color: "",
-    emergency_full_name: "",
-    emergency_phone_number: "",
-    emergency_relationship: "",
-    bank_name: "",
-    account_number: "",
-    account_name: "",
-  });
-  setCurrentScreen("welcome");
-}, []);
-  
-const handleSwitchToCustomer = useCallback(() => {
-  setCurrentScreen("customerHome");
-}, []);
-
-const handleSwitchToRider = useCallback(async () => {
-  try {
-    const res = await axiosInstance.get("auth/users/me/");
-    const user = res.data || {};
-    const rp = user.rider_profile || {};
-
-    if (user?.phone_number) {
-      setPhoneNumber(user.phone_number);
+    try {
+      await AsyncStorage.multiRemove(['access_token', 'refresh_token']);
+    } catch (err) {
+      console.log('Logout cleanup error:', err);
     }
 
-    updateRiderData({
-      firstName: user?.first_name || riderData.firstName || "",
-      lastName: user?.last_name || riderData.lastName || "",
-      email: user?.email || riderData.email || "",
-      phone_number: user?.phone_number || phoneNumber || riderData.phone_number || "",
-      residential_address: rp.residential_address || "",
-      nin_number: rp.nin_number || "",
-      vehicle_type: rp.vehicle_type || "BICYCLE",
-      plate_number: rp.plate_number || "",
-      vehicle_make: rp.vehicle_make || "",
-      vehicle_model: rp.vehicle_model || "",
-      vehicle_year: rp.vehicle_year || "",
-      vehicle_color: rp.vehicle_color || "",
-      emergency_full_name: rp.emergency_full_name || "",
-      emergency_phone_number: rp.emergency_phone_number || "",
-      emergency_relationship: rp.emergency_relationship || "",
-      bank_name: rp.bank_name || "",
-      account_number: rp.account_number || "",
-      account_name: rp.account_name || "",
-    });
+    setPhoneNumber('');
+    setRiderData(INITIAL_RIDER_DATA);
+    setCurrentScreen('welcome');
+  }, []);
 
-    const hasExistingRiderData = Boolean(
-      (user?.role || "").toUpperCase() === "RIDER" ||
-        rp?.id ||
-        rp?.nin_number ||
-        rp?.vehicle_type ||
-        rp?.plate_number ||
-        rp?.bank_name ||
-        riderData.nin_number ||
-        riderData.plate_number ||
-        riderData.bank_name
-    );
+  const handleSwitchToCustomer = useCallback(() => {
+    setCurrentScreen('customerHome');
+  }, []);
 
-    if (hasExistingRiderData) {
-      setCurrentScreen("RiderStack");
-    } else {
-      setCurrentScreen("onRiderInfo_1");
+  const handleSwitchToRider = useCallback(async () => {
+    try {
+      const res = await axiosInstance.get('auth/users/me/', { timeout: 10000 });
+      const user = res.data || {};
+      syncUserAndRiderState(user);
+      setCurrentScreen(resolveRiderDestination(user));
+    } catch {
+      setCurrentScreen('onRiderInfo_1');
     }
-  } catch (error) {
-    const hasLocalRiderData = Boolean(
-      riderData.nin_number || riderData.plate_number || riderData.bank_name
-    );
-    setCurrentScreen(hasLocalRiderData ? "RiderStack" : "onRiderInfo_1");
-  }
-}, [phoneNumber, riderData]);
+  }, [resolveRiderDestination, syncUserAndRiderState]);
 
   useEffect(() => {
     restoreSession();
@@ -295,7 +246,7 @@ const handleSwitchToRider = useCallback(async () => {
       <SafeAreaProvider>
         <View className="flex-1 bg-[#F8FCFE] items-center justify-center">
           <Image
-            source={require("./assets/codaexpress-logo.png")}
+            source={require('./assets/codaexpress-logo.png')}
             className="w-16 h-16 mb-3"
             resizeMode="contain"
           />
@@ -313,14 +264,10 @@ const handleSwitchToRider = useCallback(async () => {
       <NavigationContainer>
         <StatusBar style="light" backgroundColor="#030712" />
 
-        {/* WELCOME */}
         {currentScreen === 'welcome' && (
-          <WelcomeScreen
-            onGetStarted={() => setCurrentScreen('login')}
-          />
+          <WelcomeScreen onGetStarted={() => setCurrentScreen('login')} />
         )}
 
-        {/* PHONE SIGNUP / LOGIN LOOKUP */}
         {currentScreen === 'login' && (
           <LoginScreen
             onBack={() => setCurrentScreen('welcome')}
@@ -331,7 +278,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* REGISTRATION OTP VERIFICATION */}
         {currentScreen === 'otp' && (
           <VerifyOTPScreen
             phoneNumber={phoneNumber}
@@ -340,7 +286,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* ROLE SELECTION */}
         {currentScreen === 'role' && (
           <RoleSelectionScreen
             phoneNumber={phoneNumber}
@@ -350,7 +295,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* CUSTOMER SIGNUP */}
         {currentScreen === 'customerSignup' && (
           <CustomerSignupScreen
             phoneNumber={phoneNumber}
@@ -359,8 +303,7 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* RIDER SIGNUP */}
-        {/* {currentScreen === 'riderSignup' && (
+        {currentScreen === 'riderSignup' && (
           <RiderSignupScreen
             phoneNumber={phoneNumber}
             onBack={() => setCurrentScreen('role')}
@@ -372,35 +315,17 @@ const handleSwitchToRider = useCallback(async () => {
                 email: userDetails.email,
                 phone_number: phoneNumber,
               });
-              await restoreSession('RIDER');
-              setCurrentScreen('onRiderInfo_1');
+
+              const token = await AsyncStorage.getItem('access_token');
+              if (token) {
+                setCurrentScreen('onRiderInfo_1');
+              } else {
+                setCurrentScreen('Login');
+              }
             }}
           />
-        )} */}
-        {/* RIDER SIGNUP */}
-{currentScreen === "riderSignup" && (
-  <RiderSignupScreen
-    phoneNumber={phoneNumber}
-    onBack={() => setCurrentScreen("role")}
-    onLogin={() => setCurrentScreen("Login")}
-    onSignupSuccess={async (userDetails) => {
-      updateRiderData({
-        firstName: userDetails.firstName,
-        lastName: userDetails.lastName,
-        email: userDetails.email,
-        phone_number: phoneNumber,
-      });
+        )}
 
-      const token = await AsyncStorage.getItem("access_token");
-      if (token) {
-        setCurrentScreen("onRiderInfo_1");
-      } else {
-        setCurrentScreen("Login");
-      }
-    }}
-  />
-)}
-        {/* LOGIN */}
         {currentScreen === 'Login' && (
           <Login
             phoneNumber={phoneNumber}
@@ -413,7 +338,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* FORGOT PASSWORD - STEP 1 */}
         {currentScreen === 'forgotPassword' && (
           <ForgotPasswordScreen
             onBack={() => setCurrentScreen('Login')}
@@ -425,7 +349,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* FORGOT PASSWORD - STEP 2 */}
         {currentScreen === 'resetOtp' && (
           <ResetOTPScreen
             phoneNumber={resetPhoneNumber}
@@ -438,7 +361,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* FORGOT PASSWORD - STEP 3 */}
         {currentScreen === 'resetConfirm' && (
           <ResetPasswordConfirmScreen
             identifier={resetPhoneNumber || resetEmail}
@@ -448,28 +370,19 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* CUSTOMER HOME / TABS
-        {currentScreen === "customerHome" && (
-          
-          <CustomerTabs onLogout={handleLogout} />
-        )} */}
-
-        {/* CUSTOMER HOME / TABS */}
-        {currentScreen === "customerHome" && (
+        {currentScreen === 'customerHome' && (
           <CustomerTabs
             onSwitchToRider={handleSwitchToRider}
             onLogout={handleLogout}
           />
         )}
 
-        {/* RIDER HOME */}
         {currentScreen === 'RiderScreen1' && (
           <RiderScreen1
             onRiderinfo_1={() => setCurrentScreen('onRiderInfo_1')}
           />
         )}
 
-        {/* RIDER INFO STEP 1 */}
         {currentScreen === 'onRiderInfo_1' && (
           <RiderInfo_1
             firstName={riderData.firstName}
@@ -484,7 +397,6 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* NIN VERIFICATION */}
         {currentScreen === 'NinVerification' && (
           <NinVerification
             onBack={() => setCurrentScreen('onRiderInfo_1')}
@@ -495,16 +407,16 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {currentScreen === "onRiderInfo_2" && (
+        {currentScreen === 'onRiderInfo_2' && (
           <RiderInfo_2
-            onBack={() => setCurrentScreen("onRiderInfo_1")}
+            onBack={() => setCurrentScreen('onRiderInfo_1')}
             onNext={(vehicle) => {
-              if (vehicle === "bicycle") {
-                setCurrentScreen("EmergencyContact");
-              } else if (vehicle === "motorcycle") {
-                setCurrentScreen("MotorcycleSection");
-              } else if (vehicle === "car") {
-                setCurrentScreen("CarSection");
+              if (vehicle === 'bicycle') {
+                setCurrentScreen('EmergencyContact');
+              } else if (vehicle === 'motorcycle') {
+                setCurrentScreen('MotorcycleSection');
+              } else if (vehicle === 'car') {
+                setCurrentScreen('CarSection');
               }
             }}
           />
@@ -538,22 +450,22 @@ const handleSwitchToRider = useCallback(async () => {
           />
         )}
 
-        {/* REVIEW APPLICATION & SUBMIT */}
-        {currentScreen === "ReviewApplication" && (
+        {currentScreen === 'ReviewApplication' && (
           <ReviewApplication
-            onBack={() => setCurrentScreen("PayoutInformation")}
-            onEditPersonal={() => setCurrentScreen("onRiderInfo_1")}
-            onEditIdentity={() => setCurrentScreen("NinVerification")}
-            onEditVehicle={() => setCurrentScreen("onRiderInfo_2")}
-            onEditDocuments={() => setCurrentScreen("NinVerification")}
-            onEditEmergency={() => setCurrentScreen("EmergencyContact")}
-            onEditPayout={() => setCurrentScreen("PayoutInformation")}
-            onSubmitSuccess={() => setCurrentScreen("ApplicationSubmitted")}
+            onBack={() => setCurrentScreen('PayoutInformation')}
+            onEditPersonal={() => setCurrentScreen('onRiderInfo_1')}
+            onEditIdentity={() => setCurrentScreen('NinVerification')}
+            onEditVehicle={() => setCurrentScreen('onRiderInfo_2')}
+            onEditDocuments={() => setCurrentScreen('NinVerification')}
+            onEditEmergency={() => setCurrentScreen('EmergencyContact')}
+            onEditPayout={() => setCurrentScreen('PayoutInformation')}
+            onSubmitSuccess={() => setCurrentScreen('ApplicationSubmitted')}
           />
         )}
 
         {currentScreen === 'ApplicationSubmitted' && (
           <ApplicationSubmitted
+            riderName={riderData.firstName}
             onNext={() => setCurrentScreen('UnderReview')}
           />
         )}
@@ -562,28 +474,21 @@ const handleSwitchToRider = useCallback(async () => {
           <UnderReview
             onBack={() => setCurrentScreen('ApplicationSubmitted')}
             onNext={() => setCurrentScreen('Approved')}
+            onReupload={() => setCurrentScreen('NinVerification')}
+            onSwitchToCustomer={handleSwitchToCustomer}
           />
         )}
 
         {currentScreen === 'Approved' && (
-          <Approved
-            onNext={() => setCurrentScreen('RiderStack')}
-          />
+          <Approved onNext={() => setCurrentScreen('RiderStack')} />
         )}
 
-       {/* RIDER MAIN STACK (TABS + ACTIVE ORDER MODAL) */}
-        {/* {currentScreen === 'RiderStack' && (
-          <RiderStack onLogout={handleLogout} />
-        )} */}
-
-        {/* RIDER MAIN STACK (TABS + ACTIVE ORDER MODAL) */}
-        {currentScreen === "RiderStack" && (
+        {currentScreen === 'RiderStack' && (
           <RiderStack
             onSwitchToCustomer={handleSwitchToCustomer}
             onLogout={handleLogout}
           />
         )}
-        
       </NavigationContainer>
     </SafeAreaProvider>
   );

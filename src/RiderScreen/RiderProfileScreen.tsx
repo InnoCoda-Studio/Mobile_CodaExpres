@@ -52,9 +52,21 @@ const VEHICLE_META: Record<
   VehicleKind,
   { label: string; shortLabel: string; icon: "bicycle" | "motorbike" | "car" }
 > = {
-  BICYCLE: { label: "Bicycle Dispatch", shortLabel: "Bicycle", icon: "bicycle" },
-  MOTORCYCLE: { label: "Motorbike Dispatch", shortLabel: "Motorbike", icon: "motorbike" },
-  CAR: { label: "Car Dispatch", shortLabel: "Car", icon: "car" },
+  BICYCLE: {
+    label: "Bicycle Dispatch",
+    shortLabel: "Bicycle",
+    icon: "bicycle",
+  },
+  MOTORCYCLE: {
+    label: "Motorbike Dispatch",
+    shortLabel: "Motorbike",
+    icon: "motorbike",
+  },
+  CAR: {
+    label: "Car Dispatch",
+    shortLabel: "Car",
+    icon: "car",
+  },
 };
 
 function normalizeVehicleType(raw?: string): VehicleKind {
@@ -71,12 +83,26 @@ function maskNin(nin?: string): string {
   return `${"*".repeat(clean.length - 4)}${clean.slice(-4)}`;
 }
 
+function buildImagePart(uri: string, fallbackName: string) {
+  const filename = uri.split("/").pop() || fallbackName;
+  const extMatch = /\.(\w+)$/.exec(filename);
+  const ext = extMatch ? extMatch[1].toLowerCase() : "jpg";
+  const mimeType = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+  return {
+    uri,
+    name: filename,
+    type: mimeType,
+  } as any;
+}
+
 export default function RiderProfileScreen({
   onBack,
   onEditVehicle,
   onKycDocuments,
+  onWallet,
   onNotifications,
   onSwitchToCustomer,
+  onSupport,
   onLogout,
   avatarUri: propAvatarUri,
   fullName: propFullName,
@@ -107,7 +133,9 @@ export default function RiderProfileScreen({
   // KYC Documents Modal State
   const [kycModalVisible, setKycModalVisible] = useState(false);
   const [isSavingKyc, setIsSavingKyc] = useState(false);
-  const [kycDrafts, setKycDrafts] = useState<Partial<Record<KycDocField, string>>>({});
+  const [kycDrafts, setKycDrafts] = useState<
+    Partial<Record<KycDocField, string>>
+  >({});
 
   const initialVehicle = normalizeVehicleType(propVehicleType);
 
@@ -149,25 +177,37 @@ export default function RiderProfileScreen({
       }
 
       try {
-        const res = await axiosInstance.get("auth/users/me/");
+        const res = await axiosInstance.get("auth/users/me/", {
+          timeout: 10000,
+        });
         const user = res.data || {};
         const rp = user.rider_profile || user;
 
-        const combinedName = `${user.first_name || ""} ${user.last_name || ""}`.trim();
+        const combinedName = `${user.first_name || ""} ${
+          user.last_name || ""
+        }`.trim();
         const vType = normalizeVehicleType(rp.vehicle_type || propVehicleType);
-        const makeModel = [rp.vehicle_make, rp.vehicle_model].filter(Boolean).join(" ");
-        const yearColor = [rp.vehicle_year, rp.vehicle_color].filter(Boolean).join(" • ");
+        const makeModel = [rp.vehicle_make, rp.vehicle_model]
+          .filter(Boolean)
+          .join(" ");
+        const yearColor = [rp.vehicle_year, rp.vehicle_color]
+          .filter(Boolean)
+          .join(" • ");
         const specs = [makeModel, yearColor].filter(Boolean).join(" — ");
 
-        const statusRaw = (
-          rp.verification_status ||
-          (rp.is_approved ? "APPROVED" : "PENDING")
+        const statusRaw = String(
+          rp.verification_status || (rp.is_approved ? "APPROVED" : "PENDING")
         ).toUpperCase();
 
         setProfileState({
           fullName: combinedName || user.username || propFullName || "Rider",
           phoneNumber: user.phone_number || propPhoneNumber || "",
-          avatarUri: rp.live_selfie || rp.rider_profile || user.avatar || propAvatarUri || "",
+          avatarUri:
+            rp.live_selfie ||
+            rp.rider_profile ||
+            user.avatar ||
+            propAvatarUri ||
+            "",
           vehiclePhotoUri: rp.vehicle_photo || "",
           rawVehicleType: vType,
           vehicleLabel: VEHICLE_META[vType].label,
@@ -299,10 +339,9 @@ export default function RiderProfileScreen({
   };
 
   const handleSaveKycDocs = async () => {
-    const entries = Object.entries(kycDrafts).filter(([, uri]) => Boolean(uri)) as [
-      KycDocField,
-      string
-    ][];
+    const entries = Object.entries(kycDrafts).filter(([, uri]) =>
+      Boolean(uri)
+    ) as [KycDocField, string][];
 
     if (entries.length === 0) {
       setKycModalVisible(false);
@@ -313,22 +352,10 @@ export default function RiderProfileScreen({
     try {
       const formData = new FormData();
       entries.forEach(([field, uri]) => {
-        const filename = uri.split("/").pop() || `${field}.jpg`;
-        const extMatch = /\.(\w+)$/.exec(filename);
-        const mimeType = extMatch
-          ? `image/${extMatch[1].toLowerCase()}`
-          : "image/jpeg";
-
-        formData.append(field, {
-          uri,
-          name: filename,
-          type: mimeType,
-        } as any);
+        formData.append(field, buildImagePart(uri, `${field}.jpg`));
       });
 
-      await axiosInstance.patch("auth/riders/onboarding/", formData, {
-        headers: { "Content-Type": "multipart/form-data" },
-      });
+      await axiosInstance.patch("auth/riders/onboarding/", formData);
 
       await loadRiderProfile(false);
       setKycDrafts({});
@@ -338,7 +365,10 @@ export default function RiderProfileScreen({
         "Your updated documents have been submitted for verification."
       );
     } catch (error: any) {
-      console.log("Failed to upload KYC documents:", error?.response?.data || error);
+      console.log(
+        "Failed to upload KYC documents:",
+        error?.response?.data || error
+      );
       Alert.alert(
         "Upload Failed",
         "Could not upload your documents right now. Please try again."
@@ -382,47 +412,38 @@ export default function RiderProfileScreen({
         !/^https?:\/\//i.test(editForm.vehicle_photo_uri);
 
       let requestBody: Record<string, any> | FormData = payload;
-      let requestConfig: Record<string, any> = {};
 
       if (hasLocalPhoto) {
         const formData = new FormData();
         Object.entries(payload).forEach(([key, val]) => {
           formData.append(key, val ?? "");
         });
-
-        const uri = editForm.vehicle_photo_uri;
-        const filename = uri.split("/").pop() || "vehicle.jpg";
-        const extMatch = /\.(\w+)$/.exec(filename);
-        const mimeType = extMatch
-          ? `image/${extMatch[1].toLowerCase()}`
-          : "image/jpeg";
-
-        formData.append("vehicle_photo", {
-          uri,
-          name: filename,
-          type: mimeType,
-        } as any);
-
+        formData.append(
+          "vehicle_photo",
+          buildImagePart(editForm.vehicle_photo_uri, "vehicle.jpg")
+        );
         requestBody = formData;
-        requestConfig = {
-          headers: { "Content-Type": "multipart/form-data" },
-        };
       }
 
       const res = await axiosInstance.patch(
         "auth/riders/onboarding/",
-        requestBody,
-        requestConfig
+        requestBody
       );
       const saved = res.data?.rider_profile || res.data || payload;
 
-      const nextType = normalizeVehicleType(saved.vehicle_type || editForm.vehicle_type);
+      const nextType = normalizeVehicleType(
+        saved.vehicle_type || editForm.vehicle_type
+      );
       const nextMake = saved.vehicle_make ?? payload.vehicle_make;
       const nextModel = saved.vehicle_model ?? payload.vehicle_model;
-      const nextYear = saved.vehicle_year ? String(saved.vehicle_year) : payload.vehicle_year;
+      const nextYear = saved.vehicle_year
+        ? String(saved.vehicle_year)
+        : payload.vehicle_year;
       const nextColor = saved.vehicle_color ?? payload.vehicle_color;
       const nextPlate =
-        nextType === "BICYCLE" ? "" : (saved.plate_number ?? payload.plate_number);
+        nextType === "BICYCLE"
+          ? ""
+          : saved.plate_number ?? payload.plate_number;
       const nextPhoto = saved.vehicle_photo || editForm.vehicle_photo_uri || "";
 
       const makeModel = [nextMake, nextModel].filter(Boolean).join(" ");
@@ -445,7 +466,10 @@ export default function RiderProfileScreen({
       setEditModalVisible(false);
       Alert.alert("Updated", "Your vehicle setup has been saved.");
     } catch (error: any) {
-      console.log("Failed to update vehicle setup:", error?.response?.data || error);
+      console.log(
+        "Failed to update vehicle setup:",
+        error?.response?.data || error
+      );
       Alert.alert(
         "Update Failed",
         "Could not save vehicle details right now. Please try again."
@@ -456,21 +480,25 @@ export default function RiderProfileScreen({
   };
 
   const handleLogout = () => {
-    Alert.alert("Log Out", "Are you sure you want to log out of your rider account?", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Log Out",
-        style: "destructive",
-        onPress: async () => {
-          try {
-            await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
-          } catch (e) {
-            console.error("Error clearing tokens:", e);
-          }
-          onLogout?.();
+    Alert.alert(
+      "Log Out",
+      "Are you sure you want to log out of your rider account?",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Log Out",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              await AsyncStorage.multiRemove(["access_token", "refresh_token"]);
+            } catch (e) {
+              console.error("Error clearing tokens:", e);
+            }
+            onLogout?.();
+          },
         },
-      },
-    ]);
+      ]
+    );
   };
 
   const isApproved = profileState.isApproved;
@@ -599,7 +627,10 @@ export default function RiderProfileScreen({
         <Text className="text-white text-base font-black">Rider Profile</Text>
 
         <TouchableOpacity
-          onPress={onNotifications}
+          onPress={
+            onNotifications ||
+            (() => Alert.alert("Notifications", "No new profile alerts."))
+          }
           className="w-10 h-10 rounded-2xl bg-[#111B2A] border border-slate-800 items-center justify-center relative"
           activeOpacity={0.8}
         >
@@ -617,7 +648,11 @@ export default function RiderProfileScreen({
             tintColor="#E11D48"
           />
         }
-        contentContainerStyle={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: 40 }}
+        contentContainerStyle={{
+          paddingHorizontal: 20,
+          paddingTop: 16,
+          paddingBottom: 40,
+        }}
       >
         {isLoading && !profileState.phoneNumber ? (
           <View className="py-12 items-center justify-center">
@@ -664,7 +699,9 @@ export default function RiderProfileScreen({
                     className="mt-3 self-start px-4 py-2 rounded-xl bg-[#E11D48]"
                   >
                     <Text className="text-white text-xs font-extrabold">
-                      {isBicycle ? "Review Verification Status" : "Fix & Resubmit Details"}
+                      {isBicycle
+                        ? "Review Verification Status"
+                        : "Fix & Resubmit Details"}
                     </Text>
                   </TouchableOpacity>
                 )}
@@ -710,7 +747,9 @@ export default function RiderProfileScreen({
                           isApproved ? "text-emerald-400" : "text-amber-400"
                         }`}
                       >
-                        {isApproved ? "Verified" : profileState.verificationStatus}
+                        {isApproved
+                          ? "Verified"
+                          : profileState.verificationStatus}
                       </Text>
                     </View>
                   </View>
@@ -748,7 +787,9 @@ export default function RiderProfileScreen({
                   activeOpacity={0.75}
                   className="px-3 py-1 rounded-full bg-[#E11D48]/10 border border-[#E11D48]/30"
                 >
-                  <Text className="text-[#E11D48] text-xs font-extrabold">Edit</Text>
+                  <Text className="text-[#E11D48] text-xs font-extrabold">
+                    Edit
+                  </Text>
                 </TouchableOpacity>
               </View>
 
@@ -810,7 +851,9 @@ export default function RiderProfileScreen({
                 </Text>
                 {!isBicycle && (
                   <TouchableOpacity onPress={handleOpenKycModal}>
-                    <Text className="text-[#E11D48] text-xs font-extrabold">Manage</Text>
+                    <Text className="text-[#E11D48] text-xs font-extrabold">
+                      Manage
+                    </Text>
                   </TouchableOpacity>
                 )}
               </View>
@@ -830,7 +873,11 @@ export default function RiderProfileScreen({
                     ) : null}
                   </View>
                 </View>
-                {renderKycBadge(profileState.hasNin, "Verified & Locked", "Pending")}
+                {renderKycBadge(
+                  profileState.hasNin,
+                  "Verified & Locked",
+                  "Pending"
+                )}
               </View>
 
               {/* Live Selfie — Always Locked */}
@@ -878,84 +925,133 @@ export default function RiderProfileScreen({
                   {isCar && (
                     <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
                       <View className="flex-row items-center gap-2.5">
-                        <Ionicons name="car-sport-outline" size={18} color="#94A3B8" />
+                        <Ionicons
+                          name="car-sport-outline"
+                          size={18}
+                          color="#94A3B8"
+                        />
                         <Text className="text-slate-200 text-xs font-bold">
                           Road Worthiness
                         </Text>
                       </View>
-                      {renderKycBadge(hasRoadWorthiness, "Submitted", "Required")}
+                      {renderKycBadge(
+                        hasRoadWorthiness,
+                        "Submitted",
+                        "Required"
+                      )}
                     </View>
                   )}
 
                   <View className="flex-row items-center justify-between py-2.5">
                     <View className="flex-row items-center gap-2.5">
-                      <Ionicons name="document-text-outline" size={18} color="#94A3B8" />
+                      <Ionicons
+                        name="document-text-outline"
+                        size={18}
+                        color="#94A3B8"
+                      />
                       <Text className="text-slate-200 text-xs font-bold">
                         LASAA Branding Permit
                       </Text>
                     </View>
-                    {renderKycBadge(hasLasaa, "Uploaded", "Optional", true)}
+                    {renderKycBadge(hasLasaa, "Submitted", "Optional", true)}
                   </View>
                 </>
               )}
             </View>
 
-            {/* SETTINGS TOGGLE */}
-            <View className="bg-[#111B2A] border border-slate-800 rounded-3xl p-5 mb-5 flex-row items-center justify-between">
-              <View className="flex-row items-center gap-3 flex-1 mr-2">
-                <View className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 items-center justify-center">
-                  <Ionicons name="flash-outline" size={20} color="#FBBF24" />
-                </View>
-                <View className="flex-1">
-                  <Text className="text-white text-xs font-extrabold">
-                    Auto-Accept Orders
-                  </Text>
-                  <Text className="text-slate-400 text-[10px]">
-                    Automatically accept high-priority trips nearby
-                  </Text>
-                </View>
-              </View>
-              <Switch
-                value={autoAccept}
-                onValueChange={setAutoAccept}
-                trackColor={{ false: "#1E293B", true: "#E11D48" }}
-                thumbColor={autoAccept ? "#FFFFFF" : "#94A3B8"}
-              />
-            </View>
-
-            {/* SWITCH TO CUSTOMER MODE */}
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={onSwitchToCustomer}
-              className="bg-[#111B2A] border border-[#E11D48]/40 p-4 rounded-2xl flex-row items-center justify-between mb-4 shadow-xl"
-            >
-              <View className="flex-row items-center gap-3">
-                <View className="w-10 h-10 rounded-xl bg-[#E11D48]/10 border border-[#E11D48]/30 items-center justify-center">
-                  <Ionicons name="swap-horizontal" size={20} color="#E11D48" />
-                </View>
-                <View>
-                  <Text className="text-white text-xs font-black">
-                    Switch to Customer Mode
-                  </Text>
-                  <Text className="text-slate-400 text-[10px]">
-                    Book deliveries or send packages
-                  </Text>
-                </View>
-              </View>
-              <Ionicons name="chevron-forward" size={18} color="#64748B" />
-            </TouchableOpacity>
-
-            {/* LOGOUT BUTTON */}
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={handleLogout}
-              className="h-14 flex-row items-center justify-center rounded-2xl bg-rose-950/40 border border-rose-900/50 mb-5"
-            >
-              <Ionicons name="log-out-outline" size={20} color="#FB7185" />
-              <Text className="ml-2 text-xs font-extrabold text-rose-400">
-                Log Out of Rider Account
+            {/* DISPATCH PREFERENCES & MODE SWITCHING */}
+            <View className="bg-[#111B2A] border border-slate-800 rounded-3xl p-5 mb-5">
+              <Text className="text-white text-xs font-black uppercase tracking-wider mb-3">
+                Dispatch & Account
               </Text>
-            </TouchableOpacity>
+
+              <View className="flex-row items-center justify-between py-2.5 border-b border-slate-800/80">
+                <View className="flex-1 pr-3">
+                  <Text className="text-slate-200 text-xs font-bold">
+                    Auto-Accept Nearby Orders
+                  </Text>
+                  <Text className="text-slate-400 text-[10px] mt-0.5">
+                    Automatically claim matching runs when online
+                  </Text>
+                </View>
+                <Switch
+                  value={autoAccept}
+                  onValueChange={setAutoAccept}
+                  trackColor={{ false: "#1E293B", true: "#E11D48" }}
+                  thumbColor="#FFFFFF"
+                />
+              </View>
+
+              {onWallet && (
+                <TouchableOpacity
+                  onPress={onWallet}
+                  activeOpacity={0.75}
+                  className="flex-row items-center justify-between py-3.5 border-b border-slate-800/80"
+                >
+                  <View className="flex-row items-center gap-3">
+                    <Ionicons name="wallet-outline" size={18} color="#10B981" />
+                    <Text className="text-slate-200 text-xs font-bold">
+                      Rider Wallet & Top-Up
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#64748B" />
+                </TouchableOpacity>
+              )}
+
+              {onSupport && (
+                <TouchableOpacity
+                  onPress={onSupport}
+                  activeOpacity={0.75}
+                  className="flex-row items-center justify-between py-3.5 border-b border-slate-800/80"
+                >
+                  <View className="flex-row items-center gap-3">
+                    <Ionicons
+                      name="help-circle-outline"
+                      size={18}
+                      color="#38BDF8"
+                    />
+                    <Text className="text-slate-200 text-xs font-bold">
+                      Rider Support
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#64748B" />
+                </TouchableOpacity>
+              )}
+
+              {onSwitchToCustomer && (
+                <TouchableOpacity
+                  onPress={onSwitchToCustomer}
+                  activeOpacity={0.75}
+                  className="flex-row items-center justify-between py-3.5 border-b border-slate-800/80"
+                >
+                  <View className="flex-row items-center gap-3">
+                    <Ionicons
+                      name="swap-horizontal-outline"
+                      size={18}
+                      color="#FBBF24"
+                    />
+                    <Text className="text-slate-200 text-xs font-bold">
+                      Switch to Customer App
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={16} color="#64748B" />
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                onPress={handleLogout}
+                activeOpacity={0.75}
+                className="flex-row items-center justify-between pt-3.5"
+              >
+                <View className="flex-row items-center gap-3">
+                  <Ionicons name="log-out-outline" size={18} color="#FB7185" />
+                  <Text className="text-rose-400 text-xs font-extrabold">
+                    Log Out
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#FB7185" />
+              </TouchableOpacity>
+            </View>
           </>
         )}
       </ScrollView>
@@ -963,217 +1059,183 @@ export default function RiderProfileScreen({
       {/* EDIT VEHICLE MODAL */}
       <Modal
         visible={editModalVisible}
-        transparent
         animationType="slide"
-        statusBarTranslucent
+        transparent
         onRequestClose={() => setEditModalVisible(false)}
       >
         <KeyboardAvoidingView
-          behavior={Platform.OS === "ios" ? "padding" : "height"}
-          className="flex-1 justify-end bg-black/80"
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          className="flex-1 bg-[#030712CC] justify-end"
         >
           <View
-            className="rounded-t-3xl border-t border-slate-800 bg-[#111B2A] px-5 pt-5"
-            style={{ paddingBottom: Math.max(insets.bottom, 20) + 12 }}
+            className="bg-[#090D16] rounded-t-[32px] border-t border-slate-800 p-5"
+            style={{ paddingBottom: Math.max(insets.bottom + 12, 24) }}
           >
             <View className="flex-row items-center justify-between mb-4">
               <Text className="text-white text-base font-black">
                 Edit Vehicle Setup
               </Text>
-              <TouchableOpacity
-                onPress={() => setEditModalVisible(false)}
-                className="w-9 h-9 rounded-full bg-slate-900 border border-slate-800 items-center justify-center"
-              >
-                <Ionicons name="close" size={18} color="#94A3B8" />
+              <TouchableOpacity onPress={() => setEditModalVisible(false)}>
+                <Ionicons name="close" size={22} color="#94A3B8" />
               </TouchableOpacity>
             </View>
 
-            <Text className="text-slate-400 text-[11px] font-bold uppercase mb-2">
-              Select Dispatch Vehicle
-            </Text>
-            <View className="flex-row gap-2.5 mb-4">
-              {(["BICYCLE", "MOTORCYCLE", "CAR"] as VehicleKind[]).map((kind) => {
-                const selected = editForm.vehicle_type === kind;
-                return (
-                  <TouchableOpacity
-                    key={kind}
-                    activeOpacity={0.8}
-                    onPress={() =>
-                      setEditForm((prev) => ({ ...prev, vehicle_type: kind }))
-                    }
-                    className={`flex-1 items-center py-3 rounded-2xl border ${
-                      selected
-                        ? "bg-[#E11D48]/15 border-[#E11D48]"
-                        : "bg-[#090D16] border-slate-800"
-                    }`}
-                  >
-                    <MaterialCommunityIcons
-                      name={VEHICLE_META[kind].icon}
-                      size={22}
-                      color={selected ? "#E11D48" : "#94A3B8"}
-                    />
-                    <Text
-                      className={`text-xs font-extrabold mt-1 ${
-                        selected ? "text-white" : "text-slate-400"
-                      }`}
-                    >
-                      {VEHICLE_META[kind].shortLabel}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            {editForm.vehicle_type === "BICYCLE" ? (
-              <View className="mb-3">
-                <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                  Bicycle Brand / Color (Optional)
-                </Text>
-                <TextInput
-                  value={editForm.vehicle_color}
-                  onChangeText={(txt) =>
-                    setEditForm((prev) => ({ ...prev, vehicle_color: txt }))
+            <ScrollView showsVerticalScrollIndicator={false} className="max-h-96">
+              <Text className="text-slate-400 text-[10px] font-bold uppercase mb-2">
+                Vehicle Tier
+              </Text>
+              <View className="flex-row gap-2 mb-4">
+                {(["BICYCLE", "MOTORCYCLE", "CAR"] as VehicleKind[]).map(
+                  (kind) => {
+                    const active = editForm.vehicle_type === kind;
+                    return (
+                      <TouchableOpacity
+                        key={kind}
+                        onPress={() =>
+                          setEditForm((prev) => ({
+                            ...prev,
+                            vehicle_type: kind,
+                          }))
+                        }
+                        className={`flex-1 py-2.5 rounded-xl border items-center ${
+                          active
+                            ? "bg-[#E11D48]/20 border-[#E11D48]"
+                            : "bg-[#111B2A] border-slate-800"
+                        }`}
+                      >
+                        <Text
+                          className={`text-xs font-bold ${
+                            active ? "text-[#E11D48]" : "text-slate-400"
+                          }`}
+                        >
+                          {VEHICLE_META[kind].shortLabel}
+                        </Text>
+                      </TouchableOpacity>
+                    );
                   }
-                  placeholder="e.g. Black Sport Bicycle"
-                  placeholderTextColor="#64748B"
-                  className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
-                />
+                )}
               </View>
-            ) : (
-              <>
-                <View className="mb-3">
-                  <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                    Plate Number *
+
+              {editForm.vehicle_type !== "BICYCLE" && (
+                <>
+                  <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                    Plate Number
                   </Text>
                   <TextInput
                     value={editForm.plate_number}
-                    onChangeText={(txt) =>
-                      setEditForm((prev) => ({ ...prev, plate_number: txt }))
+                    onChangeText={(t) =>
+                      setEditForm((prev) => ({ ...prev, plate_number: t }))
                     }
-                    autoCapitalize="characters"
-                    placeholder="e.g. KJA-482-QA"
+                    placeholder="e.g. LND-412-QA"
                     placeholderTextColor="#64748B"
-                    className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-bold text-white"
+                    autoCapitalize="characters"
+                    className="bg-[#111B2A] border border-slate-800 rounded-xl px-3.5 py-3 text-white text-xs font-bold mb-3"
                   />
-                </View>
 
-                <View className="flex-row gap-2.5 mb-3">
-                  <View className="flex-1">
-                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                      Make
-                    </Text>
-                    <TextInput
-                      value={editForm.vehicle_make}
-                      onChangeText={(txt) =>
-                        setEditForm((prev) => ({ ...prev, vehicle_make: txt }))
-                      }
-                      placeholder={
-                        editForm.vehicle_type === "CAR" ? "e.g. Toyota" : "e.g. Bajaj"
-                      }
-                      placeholderTextColor="#64748B"
-                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
-                    />
+                  <View className="flex-row gap-2.5 mb-3">
+                    <View className="flex-1">
+                      <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                        Make
+                      </Text>
+                      <TextInput
+                        value={editForm.vehicle_make}
+                        onChangeText={(t) =>
+                          setEditForm((prev) => ({ ...prev, vehicle_make: t }))
+                        }
+                        placeholder="e.g. Bajaj / Toyota"
+                        placeholderTextColor="#64748B"
+                        className="bg-[#111B2A] border border-slate-800 rounded-xl px-3.5 py-3 text-white text-xs font-bold"
+                      />
+                    </View>
+                    <View className="flex-1">
+                      <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                        Model
+                      </Text>
+                      <TextInput
+                        value={editForm.vehicle_model}
+                        onChangeText={(t) =>
+                          setEditForm((prev) => ({ ...prev, vehicle_model: t }))
+                        }
+                        placeholder="e.g. Boxer / Corolla"
+                        placeholderTextColor="#64748B"
+                        className="bg-[#111B2A] border border-slate-800 rounded-xl px-3.5 py-3 text-white text-xs font-bold"
+                      />
+                    </View>
                   </View>
 
-                  <View className="flex-1">
-                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                      Model
-                    </Text>
-                    <TextInput
-                      value={editForm.vehicle_model}
-                      onChangeText={(txt) =>
-                        setEditForm((prev) => ({ ...prev, vehicle_model: txt }))
-                      }
-                      placeholder={
-                        editForm.vehicle_type === "CAR" ? "e.g. Corolla" : "e.g. Boxer BM100"
-                      }
-                      placeholderTextColor="#64748B"
-                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
-                    />
+                  <View className="flex-row gap-2.5 mb-3">
+                    <View className="flex-1">
+                      <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                        Year
+                      </Text>
+                      <TextInput
+                        value={editForm.vehicle_year}
+                        onChangeText={(t) =>
+                          setEditForm((prev) => ({ ...prev, vehicle_year: t }))
+                        }
+                        placeholder="2022"
+                        placeholderTextColor="#64748B"
+                        keyboardType="numeric"
+                        className="bg-[#111B2A] border border-slate-800 rounded-xl px-3.5 py-3 text-white text-xs font-bold"
+                      />
+                    </View>
+                    <View className="flex-1">
+                      <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                        Color
+                      </Text>
+                      <TextInput
+                        value={editForm.vehicle_color}
+                        onChangeText={(t) =>
+                          setEditForm((prev) => ({ ...prev, vehicle_color: t }))
+                        }
+                        placeholder="Black"
+                        placeholderTextColor="#64748B"
+                        className="bg-[#111B2A] border border-slate-800 rounded-xl px-3.5 py-3 text-white text-xs font-bold"
+                      />
+                    </View>
                   </View>
-                </View>
+                </>
+              )}
 
-                <View className="flex-row gap-2.5 mb-3">
-                  <View className="flex-1">
-                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                      Year
-                    </Text>
-                    <TextInput
-                      value={editForm.vehicle_year}
-                      onChangeText={(txt) =>
-                        setEditForm((prev) => ({ ...prev, vehicle_year: txt }))
-                      }
-                      keyboardType="numeric"
-                      maxLength={4}
-                      placeholder="e.g. 2019"
-                      placeholderTextColor="#64748B"
-                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
-                    />
-                  </View>
+              {editForm.vehicle_type === "BICYCLE" && (
+                <>
+                  <Text className="text-slate-400 text-[10px] font-bold uppercase mb-1">
+                    Bicycle Color / Notes
+                  </Text>
+                  <TextInput
+                    value={editForm.vehicle_color}
+                    onChangeText={(t) =>
+                      setEditForm((prev) => ({ ...prev, vehicle_color: t }))
+                    }
+                    placeholder="e.g. Matte Black Sport Bike"
+                    placeholderTextColor="#64748B"
+                    className="bg-[#111B2A] border border-slate-800 rounded-xl px-3.5 py-3 text-white text-xs font-bold mb-3"
+                  />
+                </>
+              )}
 
-                  <View className="flex-1">
-                    <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                      Color
-                    </Text>
-                    <TextInput
-                      value={editForm.vehicle_color}
-                      onChangeText={(txt) =>
-                        setEditForm((prev) => ({ ...prev, vehicle_color: txt }))
-                      }
-                      placeholder="e.g. Red / Black"
-                      placeholderTextColor="#64748B"
-                      className="h-12 rounded-2xl border border-slate-800 bg-[#090D16] px-4 text-xs font-semibold text-white"
-                    />
-                  </View>
-                </View>
-              </>
-            )}
-
-            <View className="mb-4">
-              <Text className="text-slate-400 text-[11px] font-bold uppercase mb-1.5">
-                Vehicle Photo
-              </Text>
               <TouchableOpacity
                 onPress={handlePickVehiclePhoto}
-                activeOpacity={0.8}
-                className="flex-row items-center justify-between rounded-2xl border border-slate-800 bg-[#090D16] px-4 py-3"
+                className="bg-[#111B2A] border border-dashed border-slate-700 rounded-2xl p-3.5 items-center justify-center mb-4"
               >
-                <View className="flex-row items-center gap-2.5 flex-1">
-                  <Ionicons name="image-outline" size={18} color="#38BDF8" />
-                  <Text
-                    numberOfLines={1}
-                    className="text-xs font-semibold text-slate-200 flex-1"
-                  >
-                    {editForm.vehicle_photo_uri
-                      ? "Change Vehicle Photo"
-                      : "Choose Vehicle Photo"}
-                  </Text>
-                </View>
-                <Text className="text-[11px] font-bold text-[#E11D48]">Browse</Text>
+                <Text className="text-sky-400 text-xs font-bold">
+                  {editForm.vehicle_photo_uri
+                    ? "Change Vehicle Photo"
+                    : "Upload Vehicle Photo"}
+                </Text>
               </TouchableOpacity>
-
-              {editForm.vehicle_photo_uri ? (
-                <View className="mt-2.5 overflow-hidden rounded-2xl border border-slate-800 bg-[#090D16]">
-                  <Image
-                    source={{ uri: editForm.vehicle_photo_uri }}
-                    className="h-28 w-full"
-                    resizeMode="cover"
-                  />
-                </View>
-              ) : null}
-            </View>
+            </ScrollView>
 
             <TouchableOpacity
-              activeOpacity={0.85}
-              disabled={isSavingVehicle}
               onPress={handleSaveVehicle}
-              className="h-13 py-3.5 rounded-2xl bg-[#E11D48] items-center justify-center flex-row"
+              disabled={isSavingVehicle}
+              className="bg-[#E11D48] py-4 rounded-2xl items-center mt-2"
             >
               {isSavingVehicle ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Text className="text-white text-xs font-black">
-                  Save Vehicle Details
+                <Text className="text-white text-xs font-black uppercase">
+                  Save Vehicle Changes
                 </Text>
               )}
             </TouchableOpacity>
@@ -1181,82 +1243,57 @@ export default function RiderProfileScreen({
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* MANAGE KYC DOCUMENTS MODAL (MOTORBIKE / CAR ONLY — NIN & PHOTO LOCKED) */}
+      {/* KYC DOCUMENTS MODAL */}
       <Modal
         visible={kycModalVisible}
-        transparent
         animationType="slide"
-        statusBarTranslucent
+        transparent
         onRequestClose={() => setKycModalVisible(false)}
       >
-        <View className="flex-1 justify-end bg-black/80">
+        <View className="flex-1 bg-[#030712CC] justify-end">
           <View
-            className="max-h-[85%] rounded-t-3xl border-t border-slate-800 bg-[#111B2A] px-5 pt-5"
-            style={{ paddingBottom: Math.max(insets.bottom, 20) + 12 }}
+            className="bg-[#090D16] rounded-t-[32px] border-t border-slate-800 p-5"
+            style={{ paddingBottom: Math.max(insets.bottom + 12, 24) }}
           >
-            <View className="flex-row items-center justify-between mb-3">
+            <View className="flex-row items-center justify-between mb-4">
               <Text className="text-white text-base font-black">
-                Vehicle & Permit Documents
+                Update KYC Documents
               </Text>
-              <TouchableOpacity
-                onPress={() => setKycModalVisible(false)}
-                className="w-9 h-9 rounded-full bg-slate-900 border border-slate-800 items-center justify-center"
-              >
-                <Ionicons name="close" size={18} color="#94A3B8" />
+              <TouchableOpacity onPress={() => setKycModalVisible(false)}>
+                <Ionicons name="close" size={22} color="#94A3B8" />
               </TouchableOpacity>
             </View>
 
-            <Text className="text-slate-400 text-[11px] leading-4 mb-4">
-              Your NIN and profile selfie are permanently locked. Upload or update your{" "}
-              {isCar ? "car" : "motorbike"} documents below.
-            </Text>
-
-            <ScrollView showsVerticalScrollIndicator={false} className="mb-4">
+            <ScrollView showsVerticalScrollIndicator={false} className="max-h-96">
               {vehicleDocItems.map((doc) => {
-                const draftUri = kycDrafts[doc.field];
-                const displayUri = draftUri || doc.currentUri;
-
+                const selectedUri = kycDrafts[doc.field] || doc.currentUri;
                 return (
                   <View
                     key={doc.field}
-                    className="rounded-2xl border border-slate-800 bg-[#090D16] p-3.5 mb-3"
+                    className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3.5 mb-3"
                   >
-                    <View className="flex-row items-center justify-between">
-                      <View className="flex-1 pr-3">
-                        <View className="flex-row items-center gap-2">
-                          <Text className="text-white text-xs font-extrabold">
-                            {doc.title}
-                          </Text>
-                          {doc.optional && (
-                            <Text className="text-[10px] font-bold text-slate-400">
-                              (Optional)
-                            </Text>
-                          )}
-                        </View>
-                        <Text className="text-slate-400 text-[10px] mt-0.5">
-                          {doc.subtitle}
-                        </Text>
-                      </View>
-
+                    <View className="flex-row items-center justify-between mb-1">
+                      <Text className="text-white text-xs font-bold">
+                        {doc.title}
+                      </Text>
                       <TouchableOpacity
                         onPress={() => handlePickKycDoc(doc.field)}
-                        activeOpacity={0.8}
-                        className="px-3 py-1.5 rounded-xl bg-[#E11D48]/15 border border-[#E11D48]/40"
+                        className="px-3 py-1 rounded-lg bg-[#E11D48]/15 border border-[#E11D48]/40"
                       >
                         <Text className="text-[#E11D48] text-[11px] font-extrabold">
-                          {displayUri ? "Replace" : "Upload"}
+                          {selectedUri ? "Replace" : "Choose File"}
                         </Text>
                       </TouchableOpacity>
                     </View>
-
-                    {displayUri ? (
-                      <View className="mt-2.5 overflow-hidden rounded-xl border border-slate-800">
-                        <Image
-                          source={{ uri: displayUri }}
-                          className="h-24 w-full"
-                          resizeMode="cover"
-                        />
-                      </View>
+                    <Text className="text-slate-400 text-[10px]">
+                      {doc.subtitle}
+                    </Text>
+                    {selectedUri ? (
+                      <Image
+                        source={{ uri: selectedUri }}
+                        className="h-28 w-full rounded-xl mt-2.5"
+                        resizeMode="cover"
+                      />
                     ) : null}
                   </View>
                 );
@@ -1264,16 +1301,15 @@ export default function RiderProfileScreen({
             </ScrollView>
 
             <TouchableOpacity
-              activeOpacity={0.85}
-              disabled={isSavingKyc}
               onPress={handleSaveKycDocs}
-              className="h-13 py-3.5 rounded-2xl bg-[#E11D48] items-center justify-center flex-row"
+              disabled={isSavingKyc}
+              className="bg-[#E11D48] py-4 rounded-2xl items-center mt-2"
             >
               {isSavingKyc ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
-                <Text className="text-white text-xs font-black">
-                  Save & Submit Documents
+                <Text className="text-white text-xs font-black uppercase">
+                  Submit Documents
                 </Text>
               )}
             </TouchableOpacity>

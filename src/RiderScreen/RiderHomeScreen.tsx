@@ -37,6 +37,7 @@ export interface IncomingDispatchOrder {
 }
 
 type Props = {
+  navigation?: any;
   walletBalance?: number;
   minimumFloat?: number;
   isFrozen?: boolean;
@@ -63,62 +64,112 @@ function formatNairaAmount(raw: unknown, symbol = "₦"): string {
   })}`;
 }
 
-function normalizeDispatchOrder(item: any, symbol = "₦"): IncomingDispatchOrder | null {
+function normalizeDispatchOrder(
+  item: any,
+  symbol = "₦"
+): IncomingDispatchOrder | null {
   if (!item) return null;
-  const orderId = String(item.id ?? item.order_id ?? item.reference ?? "").trim();
+  const orderId = String(
+    item.id ?? item.order_id ?? item.reference ?? ""
+  ).trim();
   if (!orderId) return null;
 
-  const distRaw = item.distance_km ?? item.distance;
+  // Match Django Order fields: distance / distance_km (DecimalField often comes as string "4.20")
+  const distRaw = item.distance_km ?? item.distance ?? item.total_distance;
+  const distNum = parseNumeric(distRaw, -1);
   const distanceLabel =
-    typeof distRaw === "number"
-      ? `${distRaw.toFixed(1)} km`
-      : distRaw
-      ? String(distRaw)
-      : "—";
+    distNum > 0
+      ? `${distNum.toFixed(1)} km`
+      : typeof distRaw === "string" && distRaw.trim() && distNum !== 0
+      ? distRaw.trim().toLowerCase().includes("km")
+        ? distRaw.trim()
+        : `${distRaw.trim()} km`
+      : "Nearby";
 
-  const payoutRaw =
-    item.rider_earning ??
-    item.estimated_earnings ??
-    item.estimatedEarnings ??
-    item.fare ??
-    0;
+  // Match Django Order fields: dynamic_earnings, final_earnings, base_earnings
+  const payoutCandidate = [
+    item.dynamic_earnings,
+    item.final_earnings,
+    item.base_earnings,
+    item.rider_earning,
+    item.estimated_earnings,
+    item.estimatedEarnings,
+    item.fare,
+    item.amount,
+  ].find((val) => parseNumeric(val, 0) > 0);
+
+  const customerObj =
+    item.customer && typeof item.customer === "object" ? item.customer : {};
+  const customerFullName = [
+    customerObj.first_name,
+    customerObj.last_name,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+
+  const customerName = String(
+    item.customer_name ??
+      item.customerName ??
+      (customerFullName ||
+        customerObj.full_name ||
+        customerObj.username ||
+        item.pickup_contact_name ||
+        "Customer")
+  );
+
+  const customerPhone = String(
+    item.customer_phone ??
+      item.customerPhone ??
+      customerObj.phone_number ??
+      item.pickup_contact_phone ??
+      ""
+  );
 
   return {
     id: orderId,
     pickup: String(item.pickup_address ?? item.pickup ?? "Pickup location"),
     dropoff: String(item.dropoff_address ?? item.dropoff ?? "Dropoff location"),
     distance: distanceLabel,
-    estimatedEarnings: formatNairaAmount(payoutRaw, symbol),
-    customerName: String(item.customer_name ?? item.customerName ?? "Customer"),
-    customerPhone: String(item.customer_phone ?? item.customerPhone ?? ""),
-    packageType: String(item.package_type ?? item.packageType ?? "Parcel Delivery"),
+    estimatedEarnings: formatNairaAmount(payoutCandidate ?? 0, symbol),
+    customerName,
+    customerPhone,
+    packageType: String(
+      item.package_type ?? item.packageType ?? "Parcel Delivery"
+    ),
     raw: item,
   };
 }
 
 export default function RiderHomeScreen({
+  navigation,
   walletBalance = 0,
   minimumFloat = 500,
   isFrozen = false,
   currencySymbol = "₦",
-  stats = {
-    todaysRuns: 0,
-    todaysEarnings: 0,
-    rating: "5.0",
-  },
+  stats,
   onTopUp = () => {},
   onNavigateTab = () => {},
   onSimulateIncomingOrder = () => {},
 }: Props) {
   const insets = useSafeAreaInsets();
 
+  const propRuns = stats?.todaysRuns ?? 0;
+  const propEarnings = stats?.todaysEarnings ?? 0;
+  const propRating = stats?.rating ?? "5.0";
+
   const [liveBalance, setLiveBalance] = useState<number>(walletBalance);
   const [liveMinFloat, setLiveMinFloat] = useState<number>(minimumFloat);
   const [liveIsFrozen, setLiveIsFrozen] = useState<boolean>(isFrozen);
-  const [liveStats, setLiveStats] = useState<RiderStatsSummary>(stats);
+  const [liveStats, setLiveStats] = useState<RiderStatsSummary>({
+    todaysRuns: propRuns,
+    todaysEarnings: propEarnings,
+    rating: propRating,
+  });
 
   const [isOnline, setIsOnline] = useState(false);
-  const [incomingOrder, setIncomingOrder] = useState<IncomingDispatchOrder | null>(null);
+  const [incomingOrder, setIncomingOrder] =
+    useState<IncomingDispatchOrder | null>(null);
   const [timeLeft, setTimeLeft] = useState(15);
   const [isActionSubmitting, setIsActionSubmitting] = useState(false);
 
@@ -142,8 +193,21 @@ export default function RiderHomeScreen({
   }, [isFrozen]);
 
   useEffect(() => {
-    setLiveStats(stats);
-  }, [stats]);
+    setLiveStats((prev) => {
+      if (
+        prev.todaysRuns === propRuns &&
+        prev.todaysEarnings === propEarnings &&
+        prev.rating === propRating
+      ) {
+        return prev;
+      }
+      return {
+        todaysRuns: propRuns,
+        todaysEarnings: propEarnings,
+        rating: propRating,
+      };
+    });
+  }, [propRuns, propEarnings, propRating]);
 
   const checkWalletBalance = useCallback(async () => {
     if (walletBusyRef.current) return;
@@ -165,7 +229,9 @@ export default function RiderHomeScreen({
 
       setLiveStats((prev) => ({
         todaysRuns:
-          typeof data.todays_runs === "number" ? data.todays_runs : prev.todaysRuns,
+          typeof data.todays_runs === "number"
+            ? data.todays_runs
+            : prev.todaysRuns,
         todaysEarnings:
           data.todays_earnings !== undefined
             ? parseNumeric(data.todays_earnings, prev.todaysEarnings)
@@ -188,6 +254,10 @@ export default function RiderHomeScreen({
   useEffect(() => {
     checkWalletBalance();
 
+    const unsubscribeFocus = navigation?.addListener?.("focus", () => {
+      checkWalletBalance();
+    });
+
     const sub = AppState.addEventListener("change", (nextState) => {
       const prev = appStateRef.current;
       appStateRef.current = nextState;
@@ -200,8 +270,11 @@ export default function RiderHomeScreen({
       }
     });
 
-    return () => sub.remove();
-  }, [checkWalletBalance]);
+    return () => {
+      unsubscribeFocus?.();
+      sub.remove();
+    };
+  }, [checkWalletBalance, navigation]);
 
   const canGoOnline = !liveIsFrozen && liveBalance >= liveMinFloat;
 
@@ -250,14 +323,20 @@ export default function RiderHomeScreen({
     pollingBusyRef.current = true;
 
     try {
-      const res = await axiosInstance.get("orders/rider/dispatch/pending/", {
+      const res = await axiosInstance.get("orders/available/", {
         timeout: 8000,
       });
       const candidate = Array.isArray(res.data)
         ? res.data[0]
         : Array.isArray(res.data?.results)
         ? res.data.results[0]
-        : res.data?.order ?? res.data;
+        : Array.isArray(res.data?.orders)
+        ? res.data.orders[0]
+        : res.data?.order ?? null;
+
+      if (candidate) {
+        console.log("Available order payload:", JSON.stringify(candidate));
+      }
 
       const normalized = normalizeDispatchOrder(candidate, currencySymbol);
       if (normalized && !declinedIdsRef.current.has(normalized.id)) {
@@ -266,7 +345,10 @@ export default function RiderHomeScreen({
     } catch (err: any) {
       const status = err?.response?.status;
       if (status && status !== 204 && status !== 404) {
-        console.log("Dispatch poll error:", err?.response?.data || err?.message || err);
+        console.log(
+          "Dispatch poll error:",
+          err?.response?.data || err?.message || err
+        );
       }
     } finally {
       pollingBusyRef.current = false;
@@ -355,9 +437,10 @@ export default function RiderHomeScreen({
     setIsActionSubmitting(true);
 
     try {
-      if (!acceptedOrder.id.startsWith("CDX-94821")) {
+      const numericId = Number(acceptedOrder.id);
+      if (Number.isInteger(numericId) && numericId > 0) {
         await axiosInstance.post(
-          `orders/${acceptedOrder.id}/accept/`,
+          `orders/${numericId}/accept/`,
           {},
           { timeout: 10000 }
         );
@@ -376,19 +459,10 @@ export default function RiderHomeScreen({
     }
   };
 
-  const handleDeclineOrder = async () => {
+  const handleDeclineOrder = () => {
     if (!incomingOrder) return;
-    const currentId = incomingOrder.id;
-    declinedIdsRef.current.add(currentId);
+    declinedIdsRef.current.add(incomingOrder.id);
     setIncomingOrder(null);
-
-    if (!currentId.startsWith("CDX-94821")) {
-      try {
-        await axiosInstance.post(`orders/${currentId}/decline/`, {}, { timeout: 8000 });
-      } catch (err) {
-        console.log("Decline sync error:", err);
-      }
-    }
   };
 
   return (
@@ -412,13 +486,13 @@ export default function RiderHomeScreen({
           </Mapbox.MapView>
         ) : (
           <View className="flex-1 items-center justify-center">
-            <Text className="text-slate-500 text-xs">Mapbox Token Missing</Text>
+            <Text className="text-xs text-slate-500">Mapbox Token Missing</Text>
           </View>
         )}
 
         {/* RADAR PULSE OVERLAY ON MAP */}
         {isOnline && !incomingOrder && (
-          <View className="absolute inset-0 items-center justify-center pointer-events-none">
+          <View className="pointer-events-none absolute inset-0 items-center justify-center">
             <Animated.View
               style={{
                 transform: [
@@ -434,11 +508,11 @@ export default function RiderHomeScreen({
                   outputRange: [0.6, 0.3, 0],
                 }),
               }}
-              className="w-48 h-48 rounded-full border-2 border-[#10B981] bg-[#10B981]/10"
+              className="h-48 w-48 rounded-full border-2 border-[#10B981] bg-[#10B981]/10"
             />
 
-            <View className="w-12 h-12 rounded-full bg-[#10B981]/20 border border-[#10B981] items-center justify-center shadow-2xl absolute">
-              <View className="w-6 h-6 rounded-full bg-[#E11D48] items-center justify-center border-2 border-white shadow-lg">
+            <View className="absolute h-12 w-12 items-center justify-center rounded-full border border-[#10B981] bg-[#10B981]/20 shadow-2xl">
+              <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#E11D48] shadow-lg">
                 <Ionicons name="bicycle" size={12} color="#FFFFFF" />
               </View>
             </View>
@@ -448,24 +522,26 @@ export default function RiderHomeScreen({
 
       {/* FLOATING HEADER */}
       <View
-        className="absolute left-4 right-4 z-20 bg-[#090D16]/95 border border-slate-800 p-3 rounded-3xl shadow-2xl"
+        className="absolute left-4 right-4 z-20 rounded-3xl border border-slate-800 bg-[#090D16]/95 p-3 shadow-2xl"
         style={{ top: insets.top + 8 }}
       >
-        <View className="flex-row items-center justify-between mb-3 px-1">
+        <View className="mb-3 flex-row items-center justify-between px-1">
           <View className="flex-row items-center gap-2">
-            <View className="w-8 h-8 rounded-xl bg-[#E11D48] items-center justify-center shadow-lg">
+            <View className="h-8 w-8 items-center justify-center rounded-xl bg-[#E11D48] shadow-lg">
               <Ionicons name="flash" size={16} color="#FFFFFF" />
             </View>
-            <Text className="text-white text-base font-black tracking-tight">
+            <Text className="text-base font-black tracking-tight text-white">
               Coda<Text className="text-[#E11D48]">Express</Text>
-              <Text className="text-slate-400 text-[10px] font-bold ml-1.5">• Rider</Text>
+              <Text className="ml-1.5 text-[10px] font-bold text-slate-400">
+                • Rider
+              </Text>
             </Text>
           </View>
 
           <View className="flex-row items-center gap-2">
             <TouchableOpacity
               onPress={onTopUp}
-              className="bg-[#111B2A] border border-slate-800 px-3 py-1.5 rounded-xl flex-row items-center gap-1.5"
+              className="flex-row items-center gap-1.5 rounded-xl border border-slate-800 bg-[#111B2A] px-3 py-1.5"
               activeOpacity={0.8}
             >
               <Ionicons name="wallet-outline" size={15} color="#10B981" />
@@ -474,22 +550,25 @@ export default function RiderHomeScreen({
                   canGoOnline ? "text-emerald-400" : "text-amber-400"
                 }`}
               >
-                {currencySymbol}{liveBalance.toLocaleString()}
+                {currencySymbol}
+                {liveBalance.toLocaleString()}
               </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
-              onPress={() => Alert.alert("Notifications", "No new dispatch alerts.")}
-              className="w-8 h-8 rounded-xl bg-[#111B2A] border border-slate-800 items-center justify-center relative"
+              onPress={() =>
+                Alert.alert("Notifications", "No new dispatch alerts.")
+              }
+              className="relative h-8 w-8 items-center justify-center rounded-xl border border-slate-800 bg-[#111B2A]"
               activeOpacity={0.8}
             >
               <Ionicons name="notifications-outline" size={16} color="#FFFFFF" />
-              <View className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[#E11D48]" />
+              <View className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[#E11D48]" />
             </TouchableOpacity>
 
             <TouchableOpacity
               onPress={() => onNavigateTab("profile")}
-              className="w-8 h-8 rounded-xl bg-[#E11D48]/10 border border-[#E11D48]/40 items-center justify-center"
+              className="h-8 w-8 items-center justify-center rounded-xl border border-[#E11D48]/40 bg-[#E11D48]/10"
               activeOpacity={0.8}
             >
               <Ionicons name="person" size={15} color="#E11D48" />
@@ -498,17 +577,19 @@ export default function RiderHomeScreen({
         </View>
 
         {/* ONLINE SEARCHING STATUS BADGE */}
-        <View className="flex-row items-center justify-between bg-[#111B2A] border border-slate-800 px-3.5 py-2.5 rounded-2xl">
+        <View className="flex-row items-center justify-between rounded-2xl border border-slate-800 bg-[#111B2A] px-3.5 py-2.5">
           <View className="flex-row items-center gap-2.5">
             <Animated.View
               style={{ opacity: isOnline ? dotPulse : 1 }}
-              className={`w-3 h-3 rounded-full ${isOnline ? "bg-emerald-500" : "bg-slate-600"}`}
+              className={`h-3 w-3 rounded-full ${
+                isOnline ? "bg-emerald-500" : "bg-slate-600"
+              }`}
             />
             <View>
-              <Text className="text-white text-xs font-black">
+              <Text className="text-xs font-black text-white">
                 {isOnline ? "SEARCHING FOR ORDERS..." : "YOU ARE OFFLINE"}
               </Text>
-              <Text className="text-slate-400 text-[9px]">
+              <Text className="text-[9px] text-slate-400">
                 {isOnline
                   ? "Radar active • Stay in demand areas"
                   : canGoOnline
@@ -529,14 +610,14 @@ export default function RiderHomeScreen({
 
       {/* TEST TRIGGER BUTTON */}
       {isOnline && !incomingOrder && (
-        <View className="absolute top-48 left-4 right-4 z-10 items-center">
+        <View className="absolute left-4 right-4 top-48 z-10 items-center">
           <TouchableOpacity
             onPress={triggerSimulatedOrder}
-            className="bg-[#090D16]/90 border border-[#E11D48]/40 px-4 py-2.5 rounded-full flex-row items-center gap-2 shadow-xl"
+            className="flex-row items-center gap-2 rounded-full border border-[#E11D48]/40 bg-[#090D16]/90 px-4 py-2.5 shadow-xl"
             activeOpacity={0.85}
           >
-            <View className="w-2 h-2 rounded-full bg-[#E11D48]" />
-            <Text className="text-white text-xs font-bold">
+            <View className="h-2 w-2 rounded-full bg-[#E11D48]" />
+            <Text className="text-xs font-bold text-white">
               ⚡ Simulate Incoming Package Request
             </Text>
           </TouchableOpacity>
@@ -546,24 +627,31 @@ export default function RiderHomeScreen({
       {/* QUICK STATS SHEET */}
       {!incomingOrder && (
         <View
-          className="absolute bottom-6 left-4 right-4 bg-[#090D16] border border-slate-800 p-4 rounded-3xl shadow-2xl flex-row justify-between items-center"
+          className="absolute bottom-6 left-4 right-4 flex-row items-center justify-between rounded-3xl border border-slate-800 bg-[#090D16] p-4 shadow-2xl"
           style={{ marginBottom: insets.bottom }}
         >
           <TouchableOpacity
             onPress={() => onNavigateTab("history")}
             className="flex-1 items-center border-r border-slate-800"
           >
-            <Text className="text-slate-400 text-[10px] uppercase font-bold">Today's Runs</Text>
-            <Text className="text-white text-lg font-black mt-0.5">{liveStats.todaysRuns}</Text>
+            <Text className="text-[10px] font-bold uppercase text-slate-400">
+              Today&apos;s Runs
+            </Text>
+            <Text className="mt-0.5 text-lg font-black text-white">
+              {liveStats.todaysRuns}
+            </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
             onPress={onTopUp}
             className="flex-1 items-center border-r border-slate-800"
           >
-            <Text className="text-slate-400 text-[10px] uppercase font-bold">Earnings</Text>
-            <Text className="text-emerald-400 text-lg font-black mt-0.5">
-              {currencySymbol}{liveStats.todaysEarnings.toLocaleString()}
+            <Text className="text-[10px] font-bold uppercase text-slate-400">
+              Earnings
+            </Text>
+            <Text className="mt-0.5 text-lg font-black text-emerald-400">
+              {currencySymbol}
+              {liveStats.todaysEarnings.toLocaleString()}
             </Text>
           </TouchableOpacity>
 
@@ -571,8 +659,12 @@ export default function RiderHomeScreen({
             onPress={() => onNavigateTab("profile")}
             className="flex-1 items-center"
           >
-            <Text className="text-slate-400 text-[10px] uppercase font-bold">Rating</Text>
-            <Text className="text-amber-400 text-lg font-black mt-0.5">★ {liveStats.rating}</Text>
+            <Text className="text-[10px] font-bold uppercase text-slate-400">
+              Rating
+            </Text>
+            <Text className="mt-0.5 text-lg font-black text-amber-400">
+              ★ {liveStats.rating}
+            </Text>
           </TouchableOpacity>
         </View>
       )}
@@ -584,58 +676,67 @@ export default function RiderHomeScreen({
         transparent
         onRequestClose={handleDeclineOrder}
       >
-        <View className="flex-1 bg-[#030712CC] justify-end">
+        <View className="flex-1 justify-end bg-[#030712CC]">
           <View
-            className="bg-[#090D16] rounded-t-[32px] border-t border-slate-800 p-5 shadow-2xl"
+            className="rounded-t-[32px] border-t border-slate-800 bg-[#090D16] p-5 shadow-2xl"
             style={{ paddingBottom: Math.max(insets.bottom + 10, 20) }}
           >
-            <View className="w-12 h-1.5 rounded-full bg-slate-700 self-center mb-4" />
+            <View className="mb-4 h-1.5 w-12 self-center rounded-full bg-slate-700" />
 
-            <View className="flex-row items-center justify-between mb-4">
-              <View className="bg-[#E11D48]/10 border border-[#E11D48]/30 px-3 py-1 rounded-full flex-row items-center gap-2">
+            <View className="mb-4 flex-row items-center justify-between">
+              <View className="flex-row items-center gap-2 rounded-full border border-[#E11D48]/30 bg-[#E11D48]/10 px-3 py-1">
                 <Ionicons name="time-outline" size={14} color="#E11D48" />
-                <Text className="text-[#E11D48] text-xs font-black uppercase">
+                <Text className="text-xs font-black uppercase text-[#E11D48]">
                   Accept in {timeLeft}s
                 </Text>
               </View>
 
-              <Text className="text-emerald-400 text-2xl font-black">
+              <Text className="text-2xl font-black text-emerald-400">
                 {incomingOrder?.estimatedEarnings}
               </Text>
             </View>
 
-            <View className="w-full h-1.5 bg-slate-800 rounded-full mb-4 overflow-hidden">
+            <View className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
               <View
-                className="h-full bg-[#E11D48] rounded-full"
+                className="h-full rounded-full bg-[#E11D48]"
                 style={{ width: `${(timeLeft / 15) * 100}%` }}
               />
             </View>
 
-            <Text className="text-white text-base font-extrabold mb-1">
+            <Text className="mb-1 text-base font-extrabold text-white">
               {incomingOrder?.packageType}
             </Text>
-            <Text className="text-slate-400 text-xs mb-4">
-              Customer: {incomingOrder?.customerName} • {incomingOrder?.distance} away
+            <Text className="mb-4 text-xs text-slate-400">
+              Customer: {incomingOrder?.customerName} •{" "}
+              {incomingOrder?.distance}
             </Text>
 
-            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-5">
-              <View className="flex-row items-center mb-3">
-                <View className="w-3 h-3 rounded-full bg-emerald-500 mr-3" />
+            <View className="mb-5 rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
+              <View className="mb-3 flex-row items-center">
+                <View className="mr-3 h-3 w-3 rounded-full bg-emerald-500" />
                 <View className="flex-1">
-                  <Text className="text-slate-400 text-[10px] uppercase font-bold">Pickup</Text>
-                  <Text className="text-white text-xs font-bold" numberOfLines={1}>
+                  <Text className="text-[10px] font-bold uppercase text-slate-400">
+                    Pickup
+                  </Text>
+                  <Text
+                    className="text-xs font-bold text-white"
+                    numberOfLines={1}
+                  >
                     {incomingOrder?.pickup}
                   </Text>
                 </View>
               </View>
 
               <View className="flex-row items-center">
-                <View className="w-3 h-3 rounded-full bg-[#E11D48] mr-3" />
+                <View className="mr-3 h-3 w-3 rounded-full bg-[#E11D48]" />
                 <View className="flex-1">
-                  <Text className="text-slate-400 text-[10px] uppercase font-bold">
+                  <Text className="text-[10px] font-bold uppercase text-slate-400">
                     Drop-off
                   </Text>
-                  <Text className="text-white text-xs font-bold" numberOfLines={1}>
+                  <Text
+                    className="text-xs font-bold text-white"
+                    numberOfLines={1}
+                  >
                     {incomingOrder?.dropoff}
                   </Text>
                 </View>
@@ -646,18 +747,22 @@ export default function RiderHomeScreen({
               <TouchableOpacity
                 onPress={handleDeclineOrder}
                 disabled={isActionSubmitting}
-                className="flex-1 bg-slate-900 border border-slate-800 py-4 rounded-2xl items-center"
+                className="flex-1 items-center rounded-2xl border border-slate-800 bg-slate-900 py-4"
               >
-                <Text className="text-slate-400 font-bold text-sm">Decline</Text>
+                <Text className="text-sm font-bold text-slate-400">
+                  Decline
+                </Text>
               </TouchableOpacity>
 
               <TouchableOpacity
                 onPress={handleAcceptOrder}
                 disabled={isActionSubmitting}
-                className="flex-1 bg-[#E11D48] py-4 rounded-2xl items-center shadow-lg"
+                className="flex-1 items-center rounded-2xl bg-[#E11D48] py-4 shadow-lg"
               >
-                <Text className="text-white font-black text-sm">
-                  {isActionSubmitting ? "Accepting..." : `Accept Order (${timeLeft}s)`}
+                <Text className="text-sm font-black text-white">
+                  {isActionSubmitting
+                    ? "Accepting..."
+                    : `Accept Order (${timeLeft}s)`}
                 </Text>
               </TouchableOpacity>
             </View>

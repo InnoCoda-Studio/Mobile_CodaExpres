@@ -30,6 +30,56 @@ interface OrderItem {
   time: string;
 }
 
+const ORDERS_ENDPOINTS = [
+  "orders/rider/history/",
+  "orders/rider/orders/",
+  "orders/",
+];
+
+const UNACCEPTED_STATUSES = new Set([
+  "pending",
+  "searching",
+  "unassigned",
+  "open",
+  "new",
+  "awaiting_rider",
+]);
+
+function isOrderAcceptedByRider(item: any): boolean {
+  if (!item || typeof item !== "object") return false;
+
+  const rawStatus = String(item.status ?? "").trim().toLowerCase();
+  if (UNACCEPTED_STATUSES.has(rawStatus)) {
+    return false;
+  }
+
+  const riderField =
+    item.rider ??
+    item.rider_id ??
+    item.accepted_by ??
+    item.driver ??
+    item.assigned_rider;
+
+  // If the payload explicitly includes a rider/accepted field and it's null/empty/false, exclude it
+  const hasRiderKey =
+    "rider" in item ||
+    "rider_id" in item ||
+    "accepted_by" in item ||
+    "driver" in item ||
+    "assigned_rider" in item;
+
+  if (hasRiderKey && !riderField) {
+    return false;
+  }
+
+  // If explicit boolean flag exists
+  if (typeof item.is_accepted === "boolean" && !item.is_accepted) {
+    return false;
+  }
+
+  return true;
+}
+
 function parseAmount(raw: unknown): number {
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
   if (typeof raw === "string") {
@@ -97,18 +147,38 @@ export default function RiderOrdersScreen({
     }
 
     try {
-      // Update this path if your Django rider order history endpoint uses a different route
-      const res = await axiosInstance.get("orders/rider/history/", { timeout: 10000 });
-      const rawList = Array.isArray(res.data)
-        ? res.data
-        : Array.isArray(res.data?.results)
-        ? res.data.results
-        : Array.isArray(res.data?.orders)
-        ? res.data.orders
-        : [];
-      setOrders(rawList.map(mapApiOrder));
+      let resolvedOrders: OrderItem[] | null = null;
+
+      for (const path of ORDERS_ENDPOINTS) {
+        try {
+          const res = await axiosInstance.get(path, { timeout: 10000 });
+          const rawList = Array.isArray(res.data)
+            ? res.data
+            : Array.isArray(res.data?.results)
+            ? res.data.results
+            : Array.isArray(res.data?.orders)
+            ? res.data.orders
+            : [];
+
+          resolvedOrders = rawList
+            .filter(isOrderAcceptedByRider)
+            .map(mapApiOrder);
+          break;
+        } catch (err: any) {
+          const status = err?.response?.status;
+          if (status === 404) {
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      setOrders(resolvedOrders ?? []);
     } catch (err: any) {
-      console.log("Failed to load rider orders:", err?.response?.data || err?.message || err);
+      console.log(
+        "Failed to load rider orders:",
+        err?.response?.data || err?.message || err
+      );
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);

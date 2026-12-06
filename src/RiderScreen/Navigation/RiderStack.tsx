@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback } from "react";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import RiderTabs from "./RiderTabs";
 import ActiveOrderTrackerScreen from "../ActiveOrderTrackerScreen";
@@ -21,17 +21,19 @@ export default function RiderStack({
   onSwitchToCustomer,
   onLogout,
 }: RiderStackProps) {
+  const renderRiderTabs = useCallback(
+    () => (
+      <RiderTabs
+        onSwitchToCustomer={onSwitchToCustomer}
+        onLogout={onLogout}
+      />
+    ),
+    [onLogout, onSwitchToCustomer]
+  );
+
   return (
     <Stack.Navigator screenOptions={{ headerShown: false }}>
-      <Stack.Screen name="RiderTabsMain">
-        {(stackProps) => (
-          <RiderTabs
-            {...stackProps}
-            onSwitchToCustomer={onSwitchToCustomer}
-            onLogout={onLogout}
-          />
-        )}
-      </Stack.Screen>
+      <Stack.Screen name="RiderTabsMain">{renderRiderTabs}</Stack.Screen>
 
       <Stack.Screen
         name="ActiveOrderTracker"

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState, useEffect } from "react";
 import {
   View,
   Text,
@@ -6,14 +6,71 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
+import axiosInstance from "../api/client";
 
 interface ApplicationSubmittedProps {
+  riderName?: string;
+  statusLabel?: string;
   onNext: () => void;
 }
 
+function extractFirstName(data: any): string | null {
+  if (!data || typeof data !== "object") return null;
+  const userObj = data.user && typeof data.user === "object" ? data.user : data;
+
+  const first = typeof userObj.first_name === "string" ? userObj.first_name.trim() : "";
+  if (first) return first;
+
+  const full =
+    typeof userObj.full_name === "string"
+      ? userObj.full_name.trim()
+      : typeof userObj.name === "string"
+      ? userObj.name.trim()
+      : "";
+  if (full) return full.split(/\s+/)[0];
+
+  const username = typeof userObj.username === "string" ? userObj.username.trim() : "";
+  if (username) return username;
+
+  return null;
+}
+
 export default function ApplicationSubmitted({
+  riderName,
+  statusLabel = "Under Review",
   onNext,
 }: ApplicationSubmittedProps) {
+  const [resolvedName, setResolvedName] = useState<string>(
+    riderName?.trim() || "Rider"
+  );
+
+  useEffect(() => {
+    if (riderName && riderName.trim()) {
+      setResolvedName(riderName.trim().split(/\s+/)[0]);
+      return;
+    }
+
+    let active = true;
+
+    const loadUserName = async () => {
+      try {
+        const res = await axiosInstance.get("auth/users/me/", { timeout: 8000 });
+        const fetched = extractFirstName(res.data);
+        if (active && fetched) {
+          setResolvedName(fetched);
+        }
+      } catch (err) {
+        // Keep fallback name if offline or endpoint isn't needed
+      }
+    };
+
+    loadUserName();
+
+    return () => {
+      active = false;
+    };
+  }, [riderName]);
+
   return (
     <SafeAreaView className="flex-1 bg-[#F8FCFE]">
       <View className="flex-1 px-5">
@@ -37,7 +94,7 @@ export default function ApplicationSubmitted({
 
           {/* THANK YOU */}
           <Text className="text-[#001F3F] text-[17px] font-bold text-center mt-3">
-            Thanks, Paul!
+            Thanks, {resolvedName}!
           </Text>
 
           {/* DESCRIPTION */}
@@ -66,7 +123,7 @@ export default function ApplicationSubmitted({
               </View>
 
               <Text className="text-[#001F3F] text-[15px] font-bold">
-                Under Review
+                {statusLabel}
               </Text>
 
             </View>
