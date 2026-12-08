@@ -1,12 +1,12 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, Image, Animated, Alert } from 'react-native';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { StyleSheet, View, Text, TouchableOpacity, Image, Animated, Alert, ImageSourcePropType } from 'react-native';
 import Mapbox from '@rnmapbox/maps';
 import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useNavigation } from "@react-navigation/native";
+import { useNavigation, useFocusEffect } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import type { CustomerStackParamList } from "./Navigation/CustomerTabs";
 
@@ -14,17 +14,54 @@ import RouteSearchScreen, { type Place } from "./RouteSearchScreen";
 import RideOptionsScreen, { type RideOption } from "./RideOptionsScreen";
 import BottomSheet from './components/BottomSheet';
 import DeliveryReviewScreen from "./DeliveryReviewScreen";
-import DeliveryTrackingScreen from "./DeliveryTrackingScreen";
-import { bookDeliveryOrder } from "../api/client";
+import apiClient, { bookDeliveryOrder } from "../api/client";
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
+const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL || "").replace(/\/api\/?$/, "");
 const RECENT_DROPOFF_KEY = "@codaexpress_recent_dropoff";
+const DEFAULT_AVATAR = require('../../assets/MinimalPinkDefaultAvatarIcon.png');
 
 if (!MAPBOX_TOKEN) {
   console.warn("Mapbox public token is missing from .env");
 } else {
   Mapbox.setAccessToken(MAPBOX_TOKEN);
 }
+
+type LiveRider = {
+  id: string;
+  name?: string;
+  vehicle_type: 'BICYCLE' | 'MOTORCYCLE' | 'CAR';
+  longitude: number;
+  latitude: number;
+  heading?: number;
+};
+
+const extractAvatarUrl = (data: any): string | null => {
+  if (!data || typeof data !== "object") return null;
+  const raw =
+    data.profile_picture ||
+    data.avatar ||
+    data.photo ||
+    data.image ||
+    data.profile?.profile_picture ||
+    data.profile?.avatar ||
+    data.profile?.photo ||
+    data.profile?.image ||
+    null;
+
+  if (!raw || typeof raw !== "string") return null;
+  if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("file://")) {
+    return raw;
+  }
+  return API_BASE_URL ? `${API_BASE_URL}${raw.startsWith("/") ? "" : "/"}${raw}` : raw;
+};
+
+const getRiderVehicleImage = (vehicleType?: string): ImageSourcePropType => {
+  const normalized = (vehicleType || '').toUpperCase();
+  if (normalized === 'BICYCLE') return require('../../assets/bisycle_move.png');
+  if (normalized === 'CAR') return require('../../assets/car.png');
+  return require('../../assets/bike-man-on-rider.png');
+};
 
 const parseNairaPrice = (price: string | number | undefined): number => {
   if (typeof price === "number" && Number.isFinite(price)) return price;
@@ -44,25 +81,94 @@ const PackageDelivery = () => {
   const [selectedRoute, setSelectedRoute] = useState<{ pickup: Place; dropoff: Place } | null>(null);
 
   const [userCoords, setUserCoords] = useState<[number, number] | null>(null);
+  const [userAvatarUrl, setUserAvatarUrl] = useState<string | null>(null);
+  const [liveRiders, setLiveRiders] = useState<LiveRider[]>([]);
   const [statusText, setStatusText] = useState("Looking for GPS...");
   const [isDark, setIsDark] = useState(true);
 
   const bounceAnim = useRef(new Animated.Value(0)).current;
-
+  const nearbyDisabledRef = useRef(false);
   const [showReview, setShowReview] = useState(false);
-  const [showTracking, setShowTracking] = useState(false);
-
   const [selectedVehicle, setSelectedVehicle] = useState<RideOption | null>(null);
 
-  
+  // 1. Load real customer profile photo from /api/auth/users/me/ + local storage
+  const loadCustomerAvatar = useCallback(async () => {
+    try {
+      const storedProfile = await AsyncStorage.getItem("@codaexpress_user_profile");
+      if (storedProfile) {
+        const parsed = JSON.parse(storedProfile);
+        const cachedPhoto = extractAvatarUrl(parsed);
+        if (cachedPhoto) setUserAvatarUrl(cachedPhoto);
+      }
 
-  const nearbyRiders = useMemo(() => {
-    if (!userCoords) return [];
-    const [lng, lat] = userCoords;
-    return [
-      { id: 'bike-1', type: 'bike', coords: [lng + 0.0028, lat + 0.0016] as [number, number], image: require('../../assets/bisycle_move.png') },
-      { id: 'car-1', type: 'car', coords: [lng - 0.0042, lat - 0.0024] as [number, number], image: require('../../assets/car.png') },
-    ];
+      const res = await apiClient.get("auth/users/me/");
+      const remoteData = res?.data;
+      if (remoteData) {
+        const remotePhoto = extractAvatarUrl(remoteData);
+        if (remotePhoto) setUserAvatarUrl(remotePhoto);
+        await AsyncStorage.setItem("@codaexpress_user_profile", JSON.stringify(remoteData));
+      }
+    } catch (err) {
+      console.log("Profile avatar load error:", err);
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadCustomerAvatar();
+    }, [loadCustomerAvatar])
+  );
+
+  // 2. Poll real online riders from Django every 5 seconds (stops if endpoint returns 404)
+  useEffect(() => {
+    if (!userCoords || nearbyDisabledRef.current) return;
+    let active = true;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const fetchNearbyLiveRiders = async () => {
+      try {
+        const [lng, lat] = userCoords;
+        const response = await apiClient.get("riders/nearby/", {
+          params: { lat, lng, radius_km: 15 },
+        });
+        if (!active) return;
+
+        const rawList = Array.isArray(response.data)
+          ? response.data
+          : response.data?.riders || response.data?.results || [];
+
+        const normalized: LiveRider[] = rawList
+          .map((item: any) => {
+            const rLng = Number(item.longitude ?? item.lng ?? item.current_longitude);
+            const rLat = Number(item.latitude ?? item.lat ?? item.current_latitude);
+            if (!Number.isFinite(rLng) || !Number.isFinite(rLat)) return null;
+            return {
+              id: String(item.id ?? item.rider_id),
+              name: item.name || item.full_name || "Rider",
+              vehicle_type: (item.vehicle_type || "MOTORCYCLE").toUpperCase() as LiveRider["vehicle_type"],
+              longitude: rLng,
+              latitude: rLat,
+              heading: Number(item.heading ?? 0),
+            };
+          })
+          .filter(Boolean) as LiveRider[];
+
+        setLiveRiders(normalized);
+      } catch (err: any) {
+        if (err?.response?.status === 404) {
+          nearbyDisabledRef.current = true;
+          if (interval) clearInterval(interval);
+        }
+      }
+    };
+
+    fetchNearbyLiveRiders();
+    interval = setInterval(fetchNearbyLiveRiders, 5000);
+
+    return () => {
+      active = false;
+      if (interval) clearInterval(interval);
+    };
   }, [userCoords]);
 
   useEffect(() => {
@@ -151,10 +257,34 @@ const PackageDelivery = () => {
     };
   }, []);
 
-  const mapVehicleTier = (vehicle: RideOption): 'BICYCLE' | 'MOTORCYCLE' | 'CAR' => {
-    const raw = (vehicle.id || vehicle.name || '').toUpperCase();
-    if (raw.includes('BICYCLE') || raw.includes('CYCLE')) return 'BICYCLE';
-    if (raw.includes('CAR') || raw.includes('VAN')) return 'CAR';
+  const mapVehicleTier = (
+    vehicle: RideOption,
+    override?: 'BICYCLE' | 'MOTORCYCLE' | 'CAR'
+  ): 'BICYCLE' | 'MOTORCYCLE' | 'CAR' => {
+    if (override === 'BICYCLE' || override === 'MOTORCYCLE' || override === 'CAR') {
+      return override;
+    }
+    if (
+      vehicle.vehicleType === 'BICYCLE' ||
+      vehicle.vehicleType === 'MOTORCYCLE' ||
+      vehicle.vehicleType === 'CAR'
+    ) {
+      return vehicle.vehicleType;
+    }
+    if (
+      vehicle.required_vehicle === 'BICYCLE' ||
+      vehicle.required_vehicle === 'MOTORCYCLE' ||
+      vehicle.required_vehicle === 'CAR'
+    ) {
+      return vehicle.required_vehicle;
+    }
+    const raw = `${vehicle.id || ''} ${vehicle.name || ''}`.toUpperCase();
+    if (raw.includes('BICYCLE') || raw.includes('CYCLE') || vehicle.id === '2') {
+      return 'BICYCLE';
+    }
+    if (raw.includes('CAR') || raw.includes('VAN') || vehicle.id === '3') {
+      return 'CAR';
+    }
     return 'MOTORCYCLE';
   };
 
@@ -197,7 +327,7 @@ const PackageDelivery = () => {
     );
   }
 
-  // 3. DELIVERY REVIEW SCREEN (Books real Order on Django & Transitions to FindingRider)
+  // 3. DELIVERY REVIEW SCREEN
   if (showReview && selectedRoute && selectedVehicle) {
     return (
       <GestureHandlerRootView style={{ flex: 1 }}>
@@ -224,6 +354,11 @@ const PackageDelivery = () => {
                   ? `${details.distanceKm.toFixed(1)} km`
                   : selectedVehicle.distance || "3.5 km";
 
+              const resolvedTier = mapVehicleTier(
+                selectedVehicle,
+                details?.required_vehicle
+              );
+
               const createdOrder = await bookDeliveryOrder({
                 pickup_address: selectedRoute.pickup.address || selectedRoute.pickup.name,
                 pickup_contact_name: details?.pickupContactName || "Sender",
@@ -233,7 +368,7 @@ const PackageDelivery = () => {
                 dropoff_contact_phone: details?.dropoffContactPhone || "",
                 package_type: details?.packageType || "Standard Parcel",
                 descriptions: details?.descriptions || "",
-                required_vehicle: mapVehicleTier(selectedVehicle),
+                required_vehicle: resolvedTier,
                 distance: exactDistanceStr,
                 estimated_earnings: exactFare,
               });
@@ -248,6 +383,7 @@ const PackageDelivery = () => {
                 dropoffCoords: selectedRoute.dropoff.coordinates,
                 distanceKm: details?.distanceKm ?? undefined,
                 vehicleId: selectedVehicle.id,
+                vehicleType: resolvedTier,
                 price: `₦${exactFare.toLocaleString("en-NG")}`,
                 numericPrice: exactFare,
                 serviceType: "delivery",
@@ -288,14 +424,20 @@ const PackageDelivery = () => {
             />
           )}
 
+          {/* REAL CUSTOMER AVATAR PIN */}
           {userCoords && (
-            <Mapbox.MarkerView id="userAvatarMarker" coordinate={userCoords}>
+            <Mapbox.MarkerView
+              key={`user-avatar-${userAvatarUrl || "default"}`}
+              id="userAvatarMarker"
+              coordinate={userCoords}
+            >
               <Animated.View style={[styles.pinWrapper, { transform: [{ scale: bounceAnim }] }]}>
                 <View style={styles.avatarContainer}>
                   <Image 
-                    source={require('../../assets/MinimalPinkDefaultAvatarIcon.png')} 
+                    source={userAvatarUrl ? { uri: userAvatarUrl } : DEFAULT_AVATAR} 
                     style={styles.avatarImage} 
                     resizeMode="cover"
+                    onError={() => setUserAvatarUrl(null)}
                   />
                 </View>
                 <View style={styles.pinStem} />
@@ -303,13 +445,21 @@ const PackageDelivery = () => {
             </Mapbox.MarkerView>
           )}
 
-          {nearbyRiders.map((rider) => (
-            <Mapbox.MarkerView key={rider.id} id={rider.id} coordinate={rider.coords}>
+          {/* REAL LIVE ONLINE RIDERS MOVING ON THE MAP */}
+          {liveRiders.map((rider) => (
+            <Mapbox.MarkerView
+              key={rider.id}
+              id={`live-rider-${rider.id}`}
+              coordinate={[rider.longitude, rider.latitude]}
+            >
               <View style={styles.vehicleContainer}>
                 <Image 
-                  source={rider.image} 
-                  style={styles.vehicleImage} 
-                  resizeMode="cover"
+                  source={getRiderVehicleImage(rider.vehicle_type)} 
+                  style={[
+                    styles.vehicleImage,
+                    rider.heading ? { transform: [{ rotate: `${rider.heading}deg` }] } : undefined,
+                  ]} 
+                  resizeMode="contain"
                 />
               </View>
             </Mapbox.MarkerView>
@@ -331,7 +481,9 @@ const PackageDelivery = () => {
         {/* TOP FLOATING BAR */}
         <View style={[styles.topBar, { top: insets.top + 10 }]} pointerEvents="box-none">
           <View style={styles.statusBox}>
-            <Text style={{ color: '#fff', fontWeight: 'bold' }}>{statusText}</Text>
+            <Text style={{ color: '#fff', fontWeight: 'bold' }}>
+              {statusText}{liveRiders.length > 0 ? ` • ${liveRiders.length} online` : ""}
+            </Text>
           </View>
           <TouchableOpacity 
             style={styles.toggleButton} 
@@ -424,7 +576,7 @@ const styles = StyleSheet.create({
     borderRadius: 23,
     backgroundColor: '#090D16',
     borderWidth: 2,
-    borderColor: '#E11D48',
+    borderColor: '#10B981',
     justifyContent: 'center',
     alignItems: 'center',
     overflow: 'hidden',
@@ -435,8 +587,8 @@ const styles = StyleSheet.create({
     elevation: 6,
   },
   vehicleImage: {
-    width: 46,
-    height: 46,
+    width: 36,
+    height: 36,
   },
   pinStem: {
     width: 4,

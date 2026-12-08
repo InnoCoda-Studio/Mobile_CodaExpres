@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   View,
   Text,
@@ -6,6 +6,9 @@ import {
   Image,
   ScrollView,
   StyleSheet,
+  Animated,
+  PanResponder,
+  Dimensions,
 } from "react-native";
 
 import Mapbox from "@rnmapbox/maps";
@@ -18,23 +21,30 @@ export type DjangoVehicleType = "BICYCLE" | "MOTORCYCLE" | "CAR";
 export type RideOption = {
   id: string;
   vehicleType: DjangoVehicleType;
+  required_vehicle: DjangoVehicleType;
   name: string;
   category: string;
   eta: string;
   price: string;
   numericPrice: number;
   distance?: string;
+  distanceKm?: number;
   duration?: string;
+  durationMin?: number;
+  paymentMethod?: string;
   badge?: string;
   image: any;
 };
 
+const SCREEN_HEIGHT = Dimensions.get("window").height;
+const SHEET_COLLAPSED_OFFSET = Math.round(SCREEN_HEIGHT * 0.42);
+
 const PICKUP_PREPARATION_MIN = 5;
 
-const VEHICLE_SPEED_FACTOR: Record<string, number> = {
-  "1": 0.85,
-  "2": 1.5,
-  "3": 1,
+const VEHICLE_SPEED_FACTOR: Record<DjangoVehicleType, number> = {
+  MOTORCYCLE: 0.85,
+  BICYCLE: 1.45,
+  CAR: 1.0,
 };
 
 const VEHICLE_PRICING: Record<DjangoVehicleType, { base: number; perKm: number }> = {
@@ -53,11 +63,16 @@ interface RideOptionsProps {
     pickup: Place;
     dropoff: Place;
   };
+  initialVehicleType?: DjangoVehicleType;
+  onSelectVehicle?: (vehicleType: DjangoVehicleType, option: RideOption) => void;
   onBack: () => void;
   onConfirm: (option: RideOption) => void;
 }
 
-const BASE_RIDE_OPTIONS: Omit<RideOption, "price" | "numericPrice">[] = [
+const BASE_RIDE_OPTIONS: Omit<
+  RideOption,
+  "price" | "numericPrice" | "required_vehicle"
+>[] = [
   {
     id: "1",
     vehicleType: "MOTORCYCLE",
@@ -92,12 +107,16 @@ const MAPBOX_TOKEN =
 
 export default function RideOptionsScreen({
   route,
+  initialVehicleType = "MOTORCYCLE",
+  onSelectVehicle,
   onBack,
   onConfirm,
 }: RideOptionsProps) {
   const insets = useSafeAreaInsets();
-  const [selectedId, setSelectedId] = useState<string>("1");
-  const [paymentMethod] = useState<string>("Cash");
+  const [selectedVehicle, setSelectedVehicle] =
+    useState<DjangoVehicleType>(initialVehicleType);
+  const [paymentMethod, setPaymentMethod] = useState<"Cash" | "Wallet">("Cash");
+  const [isSheetCollapsed, setIsSheetCollapsed] = useState(false);
 
   const pickupCoords = route.pickup.coordinates;
   const dropoffCoords = route.dropoff.coordinates;
@@ -108,27 +127,100 @@ export default function RideOptionsScreen({
   const [routeLoading, setRouteLoading] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
 
+  const sheetTranslateY = useRef(new Animated.Value(0)).current;
+  const currentTranslateRef = useRef(0);
+
+  useEffect(() => {
+    const id = sheetTranslateY.addListener(({ value }) => {
+      currentTranslateRef.current = value;
+    });
+    return () => sheetTranslateY.removeListener(id);
+  }, [sheetTranslateY]);
+
+  const animateSheet = useCallback(
+    (collapse: boolean) => {
+      setIsSheetCollapsed(collapse);
+      Animated.spring(sheetTranslateY, {
+        toValue: collapse ? SHEET_COLLAPSED_OFFSET : 0,
+        useNativeDriver: true,
+        damping: 22,
+        stiffness: 220,
+      }).start();
+    },
+    [sheetTranslateY]
+  );
+
+  const dragStartOffset = useRef(0);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, gestureState) =>
+          Math.abs(gestureState.dy) > 6,
+        onPanResponderGrant: () => {
+          dragStartOffset.current = currentTranslateRef.current;
+        },
+        onPanResponderMove: (_, gestureState) => {
+          const nextY = Math.max(
+            0,
+            Math.min(
+              SHEET_COLLAPSED_OFFSET,
+              dragStartOffset.current + gestureState.dy
+            )
+          );
+          sheetTranslateY.setValue(nextY);
+        },
+        onPanResponderRelease: (_, gestureState) => {
+          if (gestureState.vy > 0.45 || gestureState.dy > 55) {
+            animateSheet(true);
+          } else if (gestureState.vy < -0.45 || gestureState.dy < -55) {
+            animateSheet(false);
+          } else {
+            animateSheet(
+              currentTranslateRef.current > SHEET_COLLAPSED_OFFSET / 2
+            );
+          }
+        },
+      }),
+    [animateSheet, sheetTranslateY]
+  );
+
   const rideOptions: RideOption[] = useMemo(() => {
     const effectiveKm = distanceKm ?? 4.0;
-    const distanceLabel = distanceKm !== null ? `${distanceKm.toFixed(1)} km` : "4.0 km";
-    const durationLabel = durationMin !== null ? `${Math.ceil(durationMin)} min` : undefined;
+    const distanceLabel =
+      distanceKm !== null ? `${distanceKm.toFixed(1)} km` : "4.0 km";
+    const durationLabel =
+      durationMin !== null ? `${Math.ceil(durationMin)} min` : undefined;
 
     return BASE_RIDE_OPTIONS.map((opt) => {
       const rate = VEHICLE_PRICING[opt.vehicleType];
-      const rawAmount = Math.round((rate.base + effectiveKm * rate.perKm) / 50) * 50;
+      const rawAmount =
+        Math.round((rate.base + effectiveKm * rate.perKm) / 50) * 50;
 
       return {
         ...opt,
+        required_vehicle: opt.vehicleType,
         numericPrice: rawAmount,
         price: `₦${rawAmount.toLocaleString()}`,
         distance: distanceLabel,
+        distanceKm: Number(effectiveKm.toFixed(2)),
         duration: durationLabel,
+        durationMin: durationMin !== null ? Math.ceil(durationMin) : undefined,
+        paymentMethod,
       };
     });
-  }, [distanceKm, durationMin]);
+  }, [distanceKm, durationMin, paymentMethod]);
 
   const selectedOption =
-    rideOptions.find((opt) => opt.id === selectedId) ?? rideOptions[0];
+    rideOptions.find((opt) => opt.vehicleType === selectedVehicle) ??
+    rideOptions[0];
+
+  const handleSelectOption = (option: RideOption) => {
+    if (isConfirming) return;
+    setSelectedVehicle(option.vehicleType);
+    onSelectVehicle?.(option.vehicleType, option);
+  };
 
   const hasValidCoordinates =
     Array.isArray(pickupCoords) &&
@@ -145,7 +237,7 @@ export default function RideOptionsScreen({
         (pickupCoords![1] + dropoffCoords![1]) / 2,
       ];
     }
-    return pickupCoords ?? dropoffCoords ?? [0, 0];
+    return pickupCoords ?? dropoffCoords ?? [3.505, 6.4698];
   }, [hasValidCoordinates, pickupCoords, dropoffCoords]);
 
   const confirmationLocked = useRef(false);
@@ -166,11 +258,20 @@ export default function RideOptionsScreen({
     setIsConfirming(true);
 
     try {
-      onConfirm(selectedOption);
+      const payload: RideOption = {
+        ...selectedOption,
+        vehicleType: selectedVehicle,
+        required_vehicle: selectedVehicle,
+        paymentMethod,
+      };
+      onConfirm(payload);
     } catch (error) {
       console.error("Vehicle confirmation failed:", error);
-      confirmationLocked.current = false;
-      setIsConfirming(false);
+    } finally {
+      setTimeout(() => {
+        confirmationLocked.current = false;
+        setIsConfirming(false);
+      }, 600);
     }
   };
 
@@ -179,19 +280,32 @@ export default function RideOptionsScreen({
 
   const travelEtaMin =
     durationMin !== null
-      ? Math.max(1, Math.ceil(durationMin * (VEHICLE_SPEED_FACTOR[selectedOption.id] ?? 1)))
+      ? Math.max(
+          1,
+          Math.ceil(
+            durationMin * (VEHICLE_SPEED_FACTOR[selectedOption.vehicleType] ?? 1)
+          )
+        )
       : null;
 
   const deliveryEtaMin =
-    travelEtaMin !== null ? pickupEtaMin + PICKUP_PREPARATION_MIN + travelEtaMin : null;
+    travelEtaMin !== null
+      ? pickupEtaMin + PICKUP_PREPARATION_MIN + travelEtaMin
+      : null;
 
   const pickupArrivalTime = new Date(
     estimateBaseTime + pickupEtaMin * 60_000
-  ).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", hour12: true });
+  ).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
 
   const deliveryArrivalTime =
     deliveryEtaMin !== null
-      ? new Date(estimateBaseTime + deliveryEtaMin * 60_000).toLocaleTimeString(undefined, {
+      ? new Date(
+          estimateBaseTime + deliveryEtaMin * 60_000
+        ).toLocaleTimeString(undefined, {
           hour: "numeric",
           minute: "2-digit",
           hour12: true,
@@ -218,7 +332,9 @@ export default function RideOptionsScreen({
 
         const url =
           `https://api.mapbox.com/directions/v5/mapbox/driving/${coordinates}` +
-          `?geometries=geojson&overview=full&access_token=${encodeURIComponent(MAPBOX_TOKEN)}`;
+          `?geometries=geojson&overview=full&access_token=${encodeURIComponent(
+            MAPBOX_TOKEN
+          )}`;
 
         const response = await fetch(url, { signal: controller.signal });
         const data = await response.json();
@@ -248,96 +364,123 @@ export default function RideOptionsScreen({
   }, [hasValidCoordinates, pickupCoords, dropoffCoords]);
 
   return (
-    <View style={{ flex: 1, backgroundColor: "#06090F", paddingBottom: insets.bottom }}>
+    <View style={{ flex: 1, backgroundColor: "#06090F" }}>
+    
+     {/* FULL-BLEED MAP BACKGROUND (zIndex: 0) */}
+      <View
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: "#0B101D",
+          zIndex: 0,
+        }}
+      >
+        {MAPBOX_TOKEN ? (
+          <Mapbox.MapView
+            style={{ width: "100%", height: "100%" }}
+            styleURL={Mapbox.StyleURL.Dark}
+            scaleBarEnabled={false}
+            logoEnabled={false}
+            attributionEnabled={false}
+          >
+            <Mapbox.Camera
+              centerCoordinate={centerCoords}
+              zoomLevel={isSheetCollapsed ? 12.5 : 11.8}
+              animationMode="flyTo"
+              animationDuration={700}
+            />
+
+            {routeGeometry && (
+              <Mapbox.ShapeSource
+                id="realDrivingRoute"
+                shape={{
+                  type: "Feature",
+                  properties: {},
+                  geometry: routeGeometry,
+                }}
+              >
+                <Mapbox.LineLayer
+                  id="realDrivingRouteLine"
+                  style={{
+                    lineColor: "#10B981",
+                    lineWidth: 5,
+                    lineCap: "round",
+                    lineJoin: "round",
+                  }}
+                />
+              </Mapbox.ShapeSource>
+            )}
+
+            {hasValidCoordinates && (
+              <>
+                <Mapbox.MarkerView id="pickupMarker" coordinate={pickupCoords!}>
+                  <View className="items-center">
+                    <View className="rounded-full bg-emerald-500 px-3 py-1">
+                      <Text style={styles.badgeText}>Pickup</Text>
+                    </View>
+                    <View className="mt-1 h-4 w-4 rounded-full border-2 border-white bg-emerald-500" />
+                  </View>
+                </Mapbox.MarkerView>
+
+                {dropoffCoords && (
+                  <Mapbox.MarkerView
+                    id="dropoffMarker"
+                    coordinate={dropoffCoords!}
+                    anchor={{ x: 0.5, y: 0.5 }}
+                  >
+                    <View className="items-center justify-center">
+                      <Image
+                        source={require("../../assets/location.png")}
+                        style={{ width: 55, height: 55 }}
+                        resizeMode="contain"
+                      />
+                      <Text style={styles.dropoffLabel} numberOfLines={1}>
+                        {route.dropoff.name}
+                      </Text>
+                    </View>
+                  </Mapbox.MarkerView>
+                )}
+              </>
+            )}
+          </Mapbox.MapView>
+        ) : (
+          <View className="flex-1 items-center justify-center">
+            <Text className="text-xs text-slate-400">Mapbox Token Missing</Text>
+          </View>
+        )}
+      </View>
+
+
       {/* TOP ROUTE SUMMARY BAR */}
       <View
         style={{ paddingTop: Math.max(insets.top, 12) }}
-        className="px-5 pb-3 flex-row items-center justify-between border-b border-slate-800 bg-[#06090F] z-10"
+        className="z-10 flex-row items-center justify-between border-b border-slate-800/90 bg-[#06090F]/95 px-5 pb-3"
       >
         <TouchableOpacity
           onPress={onBack}
-          className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-700 items-center justify-center"
+          className="h-11 w-11 items-center justify-center rounded-2xl border border-slate-700 bg-slate-900"
           activeOpacity={0.8}
         >
           <Ionicons name="arrow-back" size={20} color="#FFFFFF" />
         </TouchableOpacity>
 
-        <View className="flex-1 mx-3 bg-slate-900 border border-slate-800 px-4 py-2.5 rounded-2xl">
+        <View className="mx-3 flex-1 rounded-2xl border border-slate-800 bg-slate-900 px-4 py-2.5">
           <Text style={styles.headerRouteText} numberOfLines={1}>
             {route.pickup.name} → {route.dropoff.name}
           </Text>
         </View>
       </View>
 
-      {/* MAP VIEW */}
-      <View className="flex-1 bg-slate-950 relative">
-        <Mapbox.MapView
-          style={{ flex: 1 }}
-          styleURL={Mapbox.StyleURL.Dark}
-          scaleBarEnabled={false}
-          logoEnabled={false}
-          attributionEnabled={false}
-        >
-          <Mapbox.Camera
-            centerCoordinate={centerCoords}
-            zoomLevel={12}
-            animationMode="flyTo"
-            animationDuration={1000}
-          />
-
-          {routeGeometry && (
-            <Mapbox.ShapeSource
-              id="realDrivingRoute"
-              shape={{
-                type: "Feature",
-                properties: {},
-                geometry: routeGeometry,
-              }}
-            >
-              <Mapbox.LineLayer
-                id="realDrivingRouteLine"
-                style={{
-                  lineColor: "#10B981",
-                  lineWidth: 5,
-                  lineCap: "round",
-                  lineJoin: "round",
-                }}
-              />
-            </Mapbox.ShapeSource>
-          )}
-
-          {hasValidCoordinates && (
-            <>
-              <Mapbox.MarkerView id="pickupMarker" coordinate={pickupCoords!}>
-                <View className="items-center">
-                  <View className="bg-emerald-500 px-3 py-1 rounded-full">
-                    <Text style={styles.badgeText}>Pickup</Text>
-                  </View>
-                  <View className="w-4 h-4 rounded-full bg-emerald-500 border-2 border-white mt-1" />
-                </View>
-              </Mapbox.MarkerView>
-
-              {dropoffCoords && (
-                <Mapbox.MarkerView id="dropoffMarker" coordinate={dropoffCoords!} anchor={{ x: 0.5, y: 0.5 }}>
-                  <View className="items-center justify-center">
-                    <Image
-                      source={require("../../assets/location.png")}
-                      style={{ width: 55, height: 55 }}
-                      resizeMode="contain"
-                    />
-                    <Text style={styles.dropoffLabel} numberOfLines={1}>
-                      {route.dropoff.name}
-                    </Text>
-                  </View>
-                </Mapbox.MarkerView>
-              )}
-            </>
-          )}
-        </Mapbox.MapView>
-
-        {/* ETA BADGE */}
-        <View className="absolute top-4 left-4 bg-slate-900 border border-slate-800 px-3.5 py-2 rounded-2xl flex-row items-center">
-          <View className="w-2.5 h-2.5 rounded-full bg-emerald-500 mr-2.5" />
+      {/* ETA BADGE */}
+      <View
+        className="z-10 flex-row items-center justify-between px-4 pt-3"
+        pointerEvents="box-none"
+      >
+        <View className="flex-row items-center rounded-2xl border border-slate-800 bg-slate-900/95 px-3.5 py-2">
+          <View className="mr-2.5 h-2.5 w-2.5 rounded-full bg-emerald-500" />
           <Text style={styles.etaBadgeText}>
             {routeLoading
               ? "Calculating route..."
@@ -348,23 +491,75 @@ export default function RideOptionsScreen({
               : "Route unavailable"}
           </Text>
         </View>
+
+        <TouchableOpacity
+          onPress={() => animateSheet(!isSheetCollapsed)}
+          className="flex-row items-center gap-1.5 rounded-2xl border border-slate-700 bg-slate-900/95 px-3 py-2"
+          activeOpacity={0.85}
+        >
+          <Ionicons
+            name={isSheetCollapsed ? "list" : "map"}
+            size={15}
+            color="#34D399"
+          />
+          <Text className="text-xs font-bold text-white">
+            {isSheetCollapsed ? "Options" : "Full Map"}
+          </Text>
+        </TouchableOpacity>
       </View>
 
-      {/* BOTTOM SHEET */}
-      <View className="bg-[#090D16] border-t border-slate-800 rounded-t-[32px] px-5 pt-4 pb-5">
-        <View style={{ width: 50, height: 4, borderRadius: 10, backgroundColor: "#475569", alignSelf: "center", marginBottom: 16 }} />
+      {/* FLOATING DRAGGABLE BOTTOM SHEET OVER MAP */}
+      <Animated.View
+        style={[
+          styles.bottomSheet,
+          {
+            paddingBottom: Math.max(insets.bottom + 12, 20),
+            transform: [{ translateY: sheetTranslateY }],
+          },
+        ]}
+      >
+        {/* DRAG HANDLE AREA */}
+        <View {...panResponder.panHandlers} className="pb-3 pt-1">
+          <TouchableOpacity
+            onPress={() => animateSheet(!isSheetCollapsed)}
+            activeOpacity={0.8}
+            className="items-center"
+          >
+            <View
+              style={{
+                width: 52,
+                height: 5,
+                borderRadius: 10,
+                backgroundColor: "#64748B",
+                marginBottom: 8,
+              }}
+            />
+            <View className="flex-row items-center gap-1.5">
+              <Ionicons
+                name={isSheetCollapsed ? "chevron-up" : "chevron-down"}
+                size={14}
+                color="#94A3B8"
+              />
+              <Text className="text-[11px] font-semibold text-slate-400">
+                {isSheetCollapsed
+                  ? `${selectedOption.name} • ${selectedOption.price} (Tap or swipe up)`
+                  : "Swipe down to see full map"}
+              </Text>
+            </View>
+          </TouchableOpacity>
+        </View>
 
         <View className="mb-4">
-          <View className="flex-row items-center justify-between mb-3">
+          <View className="mb-3 flex-row items-center justify-between">
             <Text style={styles.sectionTitle}>Estimated delivery times</Text>
-            <View className="bg-emerald-500/10 px-2.5 py-1 rounded-lg">
+            <View className="rounded-lg bg-emerald-500/10 px-2.5 py-1">
               <Text style={styles.estimatedTag}>ESTIMATED</Text>
             </View>
           </View>
 
           <View className="flex-row gap-3">
-            <View className="flex-1 bg-[#111B2A] border border-emerald-500/20 rounded-2xl p-3">
-              <View className="flex-row items-center mb-2">
+            <View className="flex-1 rounded-2xl border border-emerald-500/20 bg-[#111B2A] p-3">
+              <View className="mb-2 flex-row items-center">
                 <Ionicons name="location-outline" size={16} color="#10B981" />
                 <Text style={styles.timeLabel}>Rider pickup</Text>
               </View>
@@ -372,48 +567,62 @@ export default function RideOptionsScreen({
               <Text style={styles.timeSub}>Around {pickupArrivalTime}</Text>
             </View>
 
-            <View className="flex-1 bg-[#111B2A] border border-rose-500/20 rounded-2xl p-3">
-              <View className="flex-row items-center mb-2">
+            <View className="flex-1 rounded-2xl border border-rose-500/20 bg-[#111B2A] p-3">
+              <View className="mb-2 flex-row items-center">
                 <Ionicons name="flag-outline" size={16} color="#E11D48" />
                 <Text style={styles.timeLabel}>Delivery</Text>
               </View>
-              <Text style={styles.timeValue}>{deliveryEtaMin !== null ? `${deliveryEtaMin} min` : "--"}</Text>
-              <Text style={styles.timeSubRed}>{deliveryArrivalTime ? `Around ${deliveryArrivalTime}` : "Calculating..."}</Text>
+              <Text style={styles.timeValue}>
+                {deliveryEtaMin !== null ? `${deliveryEtaMin} min` : "--"}
+              </Text>
+              <Text style={styles.timeSubRed}>
+                {deliveryArrivalTime
+                  ? `Around ${deliveryArrivalTime}`
+                  : "Calculating..."}
+              </Text>
             </View>
           </View>
         </View>
 
         {/* VEHICLE LIST */}
-        <ScrollView style={{ maxHeight: 250 }} showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 10 }}>
+        <ScrollView
+          style={{ maxHeight: 230 }}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={{ paddingBottom: 10 }}
+        >
           {rideOptions.map((option) => {
-            const isSelected = selectedId === option.id;
+            const isSelected = selectedVehicle === option.vehicleType;
 
             return (
               <TouchableOpacity
                 key={option.id}
-                onPress={() => {
-                  if (!isConfirming) {
-                    setSelectedId(option.id);
-                  }
-                }}
+                onPress={() => handleSelectOption(option)}
                 activeOpacity={0.85}
                 style={[
                   styles.vehicleCard,
-                  isSelected ? styles.vehicleCardSelected : styles.vehicleCardNormal,
+                  isSelected
+                    ? styles.vehicleCardSelected
+                    : styles.vehicleCardNormal,
                 ]}
               >
-                <View className="flex-row items-center flex-1">
-                  <Image source={option.image} style={{ width: 64, height: 48 }} resizeMode="contain" />
+                <View className="flex-1 flex-row items-center">
+                  <Image
+                    source={option.image}
+                    style={{ width: 64, height: 48 }}
+                    resizeMode="contain"
+                  />
                   <View className="ml-4 flex-1">
                     <View className="flex-row items-center">
                       <Text style={styles.vehicleName}>{option.name}</Text>
                       {option.badge && (
-                        <View className="ml-2 bg-emerald-500/20 px-2 py-0.5 rounded-md">
+                        <View className="ml-2 rounded-md bg-emerald-500/20 px-2 py-0.5">
                           <Text style={styles.badgeLabel}>{option.badge}</Text>
                         </View>
                       )}
                     </View>
-                    <Text style={styles.vehicleCategory}>{option.category}</Text>
+                    <Text style={styles.vehicleCategory}>
+                      {option.category}
+                    </Text>
                   </View>
                 </View>
 
@@ -426,18 +635,37 @@ export default function RideOptionsScreen({
         </ScrollView>
 
         {/* CONFIRM BUTTON */}
-        <View className="pt-3 border-t border-slate-800 flex-row items-center justify-between mt-2">
-          <TouchableOpacity className="bg-slate-900 border border-slate-800 px-4 py-3.5 rounded-2xl flex-row items-center mr-3" activeOpacity={0.8}>
-            <Ionicons name="wallet-outline" size={18} color="#10B981" style={{ marginRight: 6 }} />
+        <View className="mt-2 flex-row items-center justify-between border-t border-slate-800 pt-3">
+          <TouchableOpacity
+            onPress={() =>
+              setPaymentMethod((prev) => (prev === "Cash" ? "Wallet" : "Cash"))
+            }
+            className="mr-3 flex-row items-center rounded-2xl border border-slate-800 bg-slate-900 px-4 py-3.5"
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name="wallet-outline"
+              size={18}
+              color="#10B981"
+              style={{ marginRight: 6 }}
+            />
             <Text style={styles.walletText}>{paymentMethod}</Text>
-            <Ionicons name="chevron-down" size={14} color="#94A3B8" style={{ marginLeft: 6 }} />
+            <Ionicons
+              name="swap-horizontal"
+              size={14}
+              color="#94A3B8"
+              style={{ marginLeft: 6 }}
+            />
           </TouchableOpacity>
 
           <TouchableOpacity
             disabled={!canConfirm}
             onPress={handleVehicleConfirm}
             activeOpacity={0.85}
-            style={[styles.confirmButton, !canConfirm && styles.confirmButtonDisabled]}
+            style={[
+              styles.confirmButton,
+              !canConfirm && styles.confirmButtonDisabled,
+            ]}
           >
             <Text style={styles.confirmButtonText}>
               {isConfirming
@@ -450,19 +678,47 @@ export default function RideOptionsScreen({
             </Text>
 
             {!isConfirming && canConfirm && (
-              <Ionicons name="arrow-forward" size={18} color="#FFFFFF" style={{ marginLeft: 8 }} />
+              <Ionicons
+                name="arrow-forward"
+                size={18}
+                color="#FFFFFF"
+                style={{ marginLeft: 8 }}
+              />
             )}
           </TouchableOpacity>
         </View>
-      </View>
+      </Animated.View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  bottomSheet: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: "#090D16",
+    borderTopWidth: 1,
+    borderTopColor: "#1E293B",
+    borderTopLeftRadius: 32,
+    borderTopRightRadius: 32,
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    zIndex: 20,
+  },
   headerRouteText: { color: "#FFFFFF", fontSize: 13, fontWeight: "600" },
   badgeText: { color: "#FFFFFF", fontSize: 12, fontWeight: "700" },
-  dropoffLabel: { color: "#FFFFFF", fontSize: 10, fontWeight: "700", marginTop: 4, backgroundColor: "#090D16", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
+  dropoffLabel: {
+    color: "#FFFFFF",
+    fontSize: 10,
+    fontWeight: "700",
+    marginTop: 4,
+    backgroundColor: "#090D16",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
   etaBadgeText: { color: "#E2E8F0", fontSize: 12, fontWeight: "600" },
   sectionTitle: { color: "#FFFFFF", fontSize: 16, fontWeight: "700" },
   estimatedTag: { color: "#34D399", fontSize: 10, fontWeight: "700" },
@@ -470,15 +726,39 @@ const styles = StyleSheet.create({
   timeValue: { color: "#FFFFFF", fontSize: 18, fontWeight: "800", marginTop: 2 },
   timeSub: { color: "#34D399", fontSize: 12, marginTop: 2, fontWeight: "600" },
   timeSubRed: { color: "#F43F5E", fontSize: 12, marginTop: 2, fontWeight: "600" },
-  vehicleCard: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 16, marginBottom: 12, borderRadius: 16, borderWidth: 2 },
+  vehicleCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: 16,
+    marginBottom: 12,
+    borderRadius: 16,
+    borderWidth: 2,
+  },
   vehicleCardSelected: { backgroundColor: "#161D31", borderColor: "#E11D48" },
-  vehicleCardNormal: { backgroundColor: "rgba(15, 23, 42, 0.8)", borderColor: "#1E293B" },
+  vehicleCardNormal: {
+    backgroundColor: "rgba(15, 23, 42, 0.8)",
+    borderColor: "#1E293B",
+  },
   vehicleName: { color: "#FFFFFF", fontSize: 15, fontWeight: "700" },
-  badgeLabel: { color: "#34D399", fontSize: 9, fontWeight: "800", textTransform: "uppercase" },
+  badgeLabel: {
+    color: "#34D399",
+    fontSize: 9,
+    fontWeight: "800",
+    textTransform: "uppercase",
+  },
   vehicleCategory: { color: "#94A3B8", fontSize: 12, marginTop: 2 },
   vehiclePrice: { color: "#FFFFFF", fontSize: 17, fontWeight: "900" },
   walletText: { color: "#FFFFFF", fontWeight: "700", fontSize: 14 },
-  confirmButton: { flex: 1, backgroundColor: "#E11D48", borderRadius: 16, paddingVertical: 16, flexDirection: "row", alignItems: "center", justifyContent: "center" },
+  confirmButton: {
+    flex: 1,
+    backgroundColor: "#E11D48",
+    borderRadius: 16,
+    paddingVertical: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+  },
   confirmButtonDisabled: { backgroundColor: "#334155", opacity: 0.6 },
   confirmButtonText: { color: "#FFFFFF", fontWeight: "800", fontSize: 15 },
 });

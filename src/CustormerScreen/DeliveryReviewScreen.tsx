@@ -3,6 +3,7 @@ import React, {
   useState,
   useEffect,
   useRef,
+  useCallback,
 } from "react";
 import {
   View,
@@ -17,13 +18,16 @@ import {
   Platform,
   Image,
   ImageSourcePropType,
+  Animated,
+  PanResponder,
+  Dimensions,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Mapbox from "@rnmapbox/maps";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import type { RideOption } from "./RideOptionsScreen";
+import type { RideOption, DjangoVehicleType } from "./RideOptionsScreen";
 import type { Place } from "./RouteSearchScreen";
 
 export type DeliveryRoute = {
@@ -48,6 +52,8 @@ type Props = {
     numericPrice: number;
     vehicleId: string;
     vehicleName: string;
+    vehicleType: DjangoVehicleType;
+    required_vehicle: DjangoVehicleType;
     distanceKm: number | null;
   }) => void | Promise<void>;
 };
@@ -61,6 +67,8 @@ type RouteGeometry = {
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
 const MAX_BICYCLE_DISTANCE_KM = 8.0;
+const SCREEN_HEIGHT = Dimensions.get("window").height;
+const SHEET_COLLAPSED_OFFSET = Math.round(SCREEN_HEIGHT * 0.46);
 
 const VEHICLE_IMAGES: Record<string, ImageSourcePropType> = {
   bicycle: require("../../assets/bisycle_move.png"),
@@ -70,23 +78,41 @@ const VEHICLE_IMAGES: Record<string, ImageSourcePropType> = {
   van: require("../../assets/car.png"),
 };
 
-const getVehicleImage = (vehicle: RideOption): ImageSourcePropType => {
+const resolveDjangoVehicleType = (vehicle: RideOption): DjangoVehicleType => {
+  if (
+    vehicle.vehicleType === "BICYCLE" ||
+    vehicle.vehicleType === "MOTORCYCLE" ||
+    vehicle.vehicleType === "CAR"
+  ) {
+    return vehicle.vehicleType;
+  }
+  if (
+    vehicle.required_vehicle === "BICYCLE" ||
+    vehicle.required_vehicle === "MOTORCYCLE" ||
+    vehicle.required_vehicle === "CAR"
+  ) {
+    return vehicle.required_vehicle;
+  }
   const key = `${vehicle.id || ""} ${vehicle.name || ""}`.toLowerCase();
-  if (key.includes("bicycle") || key.includes("pedal")) {
-    return VEHICLE_IMAGES.bicycle;
+  if (key.includes("bicycle") || key.includes("pedal") || vehicle.id === "2") {
+    return "BICYCLE";
   }
-  if (key.includes("car") || key.includes("sedan")) {
-    return VEHICLE_IMAGES.car;
+  if (
+    key.includes("car") ||
+    key.includes("van") ||
+    key.includes("sedan") ||
+    vehicle.id === "3"
+  ) {
+    return "CAR";
   }
-  if (key.includes("van") || key.includes("truck") || key.includes("bus")) {
-    return VEHICLE_IMAGES.van;
-  }
-  return VEHICLE_IMAGES.motorcycle;
+  return "MOTORCYCLE";
 };
 
-const isBicycleTier = (vehicle: RideOption): boolean => {
-  const key = `${vehicle.id || ""} ${vehicle.name || ""}`.toLowerCase();
-  return key.includes("bicycle") || key.includes("pedal");
+const getVehicleImage = (vehicle: RideOption): ImageSourcePropType => {
+  const type = resolveDjangoVehicleType(vehicle);
+  if (type === "BICYCLE") return VEHICLE_IMAGES.bicycle;
+  if (type === "CAR") return VEHICLE_IMAGES.car;
+  return VEHICLE_IMAGES.motorcycle;
 };
 
 const isValidCoordinates = (value: unknown): value is Coordinates => {
@@ -116,6 +142,8 @@ export default function DeliveryReviewScreen({
   const [busy, setBusy] = useState(false);
   const [routeLoading, setRouteLoading] = useState(false);
   const [routeError, setRouteError] = useState<string | null>(null);
+  const [isSheetCollapsed, setIsSheetCollapsed] = useState(false);
+  const isCollapsedRef = useRef(false);
 
   const [routeGeometry, setRouteGeometry] = useState<RouteGeometry | null>(null);
   const [distanceKm, setDistanceKm] = useState<number | null>(null);
@@ -128,6 +156,11 @@ export default function DeliveryReviewScreen({
   const [packageType, setPackageType] = useState("Standard Parcel");
   const [descriptions, setDescriptions] = useState("");
 
+  const resolvedVehicleType = useMemo(
+    () => resolveDjangoVehicleType(vehicle),
+    [vehicle]
+  );
+
   const pickup = route.pickup.coordinates;
   const dropoff = route.dropoff.coordinates;
 
@@ -135,14 +168,90 @@ export default function DeliveryReviewScreen({
   const validDropoff = isValidCoordinates(dropoff);
   const good = validPickup && validDropoff;
 
+  // Draggable sheet state (no nested TouchableOpacity stealing pan gestures)
+  const sheetTranslateY = useRef(new Animated.Value(0)).current;
+  const currentTranslateRef = useRef(0);
+  const dragStartOffset = useRef(0);
+
+  useEffect(() => {
+    const id = sheetTranslateY.addListener(({ value }) => {
+      currentTranslateRef.current = value;
+    });
+    return () => sheetTranslateY.removeListener(id);
+  }, [sheetTranslateY]);
+
+  const animateSheet = useCallback(
+    (collapse: boolean) => {
+      isCollapsedRef.current = collapse;
+      setIsSheetCollapsed(collapse);
+      Animated.spring(sheetTranslateY, {
+        toValue: collapse ? SHEET_COLLAPSED_OFFSET : 0,
+        useNativeDriver: true,
+        damping: 22,
+        stiffness: 220,
+      }).start();
+
+      if (cameraRef.current && good) {
+        cameraRef.current.fitBounds(
+          [Math.max(pickup[0], dropoff[0]), Math.max(pickup[1], dropoff[1])],
+          [Math.min(pickup[0], dropoff[0]), Math.min(pickup[1], dropoff[1])],
+          [110, 60, collapse ? 160 : 350, 60],
+          450
+        );
+      }
+    },
+    [sheetTranslateY, good, pickup, dropoff]
+  );
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => {
+          sheetTranslateY.stopAnimation((val) => {
+            dragStartOffset.current = val;
+          });
+        },
+        onPanResponderMove: (_, g) => {
+          const nextY = Math.max(
+            0,
+            Math.min(SHEET_COLLAPSED_OFFSET, dragStartOffset.current + g.dy)
+          );
+          sheetTranslateY.setValue(nextY);
+        },
+        onPanResponderRelease: (_, g) => {
+          // Treat a short tap (< 6px drag) as a toggle
+          if (Math.abs(g.dy) < 6 && Math.abs(g.dx) < 6) {
+            animateSheet(!isCollapsedRef.current);
+            return;
+          }
+          if (g.vy > 0.35 || g.dy > 45) {
+            animateSheet(true);
+          } else if (g.vy < -0.35 || g.dy < -45) {
+            animateSheet(false);
+          } else {
+            animateSheet(
+              currentTranslateRef.current > SHEET_COLLAPSED_OFFSET / 2
+            );
+          }
+        },
+      }),
+    [animateSheet, sheetTranslateY]
+  );
+
   const isBicycleTooFar = useMemo(() => {
-    if (!isBicycleTier(vehicle) || distanceKm === null) return false;
+    if (resolvedVehicleType !== "BICYCLE" || distanceKm === null) return false;
     return distanceKm > MAX_BICYCLE_DISTANCE_KM;
-  }, [vehicle, distanceKm]);
+  }, [resolvedVehicleType, distanceKm]);
 
   const numericPrice = useMemo(() => {
+    if (typeof vehicle.numericPrice === "number" && vehicle.numericPrice > 0) {
+      return vehicle.numericPrice;
+    }
     return Number(String(vehicle.price || "0").replace(/[^0-9.]/g, "")) || 0;
-  }, [vehicle.price]);
+  }, [vehicle.numericPrice, vehicle.price]);
 
   useEffect(() => {
     async function loadUserProfile() {
@@ -189,12 +298,12 @@ export default function DeliveryReviewScreen({
         Math.min(pickup[0], dropoff[0]),
         Math.min(pickup[1], dropoff[1]),
       ] as Coordinates,
-      paddingTop: 120,
-      paddingBottom: 340,
+      paddingTop: 110,
+      paddingBottom: isSheetCollapsed ? 160 : 350,
       paddingLeft: 60,
       paddingRight: 60,
     };
-  }, [good, pickup, dropoff]);
+  }, [good, pickup, dropoff, isSheetCollapsed]);
 
   useEffect(() => {
     mounted.current = true;
@@ -246,7 +355,7 @@ export default function DeliveryReviewScreen({
         setDistanceKm(km);
         setDurationMin(bestRoute.duration / 60);
 
-        if (isBicycleTier(vehicle) && km > MAX_BICYCLE_DISTANCE_KM) {
+        if (resolvedVehicleType === "BICYCLE" && km > MAX_BICYCLE_DISTANCE_KM) {
           Alert.alert(
             "Long Distance Detected",
             `This trip is ${km.toFixed(1)} km. Bicycles are limited to trips under ${MAX_BICYCLE_DISTANCE_KM} km. Please switch to a Motorcycle or Car.`,
@@ -271,7 +380,7 @@ export default function DeliveryReviewScreen({
 
     fetchRoute();
     return () => controller.abort();
-  }, [good, pickup, dropoff, vehicle]);
+  }, [good, pickup, dropoff, resolvedVehicleType]);
 
   const handleConfirm = async () => {
     if (!good || busy || confirmationLocked.current) return;
@@ -292,29 +401,42 @@ export default function DeliveryReviewScreen({
     }
 
     if (!pickupContactPhone.trim() || !dropoffContactPhone.trim()) {
-      Alert.alert("Missing Information", "Please provide phone numbers for both sender and recipient.");
+      Alert.alert(
+        "Missing Information",
+        "Please provide phone numbers for both sender and recipient."
+      );
       return;
     }
 
     confirmationLocked.current = true;
     setBusy(true);
 
+    const payload = {
+      pickupContactName: pickupContactName.trim() || "Sender",
+      pickupContactPhone: pickupContactPhone.trim(),
+      dropoffContactName: dropoffContactName.trim() || "Recipient",
+      dropoffContactPhone: dropoffContactPhone.trim(),
+      packageType: packageType.trim() || "Standard Parcel",
+      descriptions:
+        descriptions.trim() || packageType.trim() || "Standard Parcel",
+      finalPrice: vehicle.price,
+      numericPrice,
+      vehicleId: vehicle.id,
+      vehicleName: vehicle.name,
+      vehicleType: resolvedVehicleType,
+      required_vehicle: resolvedVehicleType,
+      distanceKm,
+    };
+
+    console.log("Dispatching customer vehicle booking:", payload);
+
     try {
-      await onConfirm({
-        pickupContactName: pickupContactName.trim() || "Sender",
-        pickupContactPhone: pickupContactPhone.trim(),
-        dropoffContactName: dropoffContactName.trim() || "Recipient",
-        dropoffContactPhone: dropoffContactPhone.trim(),
-        packageType: packageType.trim() || "Standard Parcel",
-        descriptions: descriptions.trim(),
-        finalPrice: vehicle.price,
-        numericPrice,
-        vehicleId: vehicle.id,
-        vehicleName: vehicle.name,
-        distanceKm,
-      });
+      await onConfirm(payload);
     } catch (error) {
-      Alert.alert("Booking failed", "Unable to confirm your delivery. Please try again.");
+      Alert.alert(
+        "Booking failed",
+        "Unable to confirm your delivery. Please try again."
+      );
     } finally {
       confirmationLocked.current = false;
       if (mounted.current) setBusy(false);
@@ -324,7 +446,12 @@ export default function DeliveryReviewScreen({
   const handleRecenter = () => {
     if (!cameraRef.current) return;
     if (bounds) {
-      cameraRef.current.fitBounds(bounds.ne, bounds.sw, [120, 60, 340, 60], 600);
+      cameraRef.current.fitBounds(
+        bounds.ne,
+        bounds.sw,
+        [110, 60, isSheetCollapsed ? 160 : 350, 60],
+        600
+      );
     } else {
       cameraRef.current.setCamera({
         centerCoordinate: center,
@@ -388,14 +515,20 @@ export default function DeliveryReviewScreen({
           </Mapbox.MapView>
         ) : (
           <View style={styles.mapFallback}>
-            <Text style={styles.fallbackText}>Select valid locations to preview map</Text>
+            <Text style={styles.fallbackText}>
+              Select valid locations to preview map
+            </Text>
           </View>
         )}
       </View>
 
       {/* 2. FLOATING HEADER */}
       <View style={[styles.floatingHeader, { top: insets.top + 10 }]}>
-        <TouchableOpacity style={styles.backButton} onPress={onBack} activeOpacity={0.8}>
+        <TouchableOpacity
+          style={styles.backButton}
+          onPress={onBack}
+          activeOpacity={0.8}
+        >
           <Ionicons name="arrow-back" size={20} color="#FFFFFF" />
         </TouchableOpacity>
 
@@ -410,143 +543,184 @@ export default function DeliveryReviewScreen({
           </Text>
         </View>
 
-        <TouchableOpacity style={styles.recenterButton} onPress={handleRecenter} activeOpacity={0.8}>
+        <TouchableOpacity
+          style={styles.recenterButton}
+          onPress={handleRecenter}
+          activeOpacity={0.8}
+        >
           <Ionicons name="locate" size={20} color="#FFFFFF" />
         </TouchableOpacity>
       </View>
 
-      {/* 3. CONTACT SHEET */}
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={[styles.sheetContainer, { paddingBottom: Math.max(insets.bottom + 10, 16) }]}
+      {/* 3. DRAGGABLE CONTACT SHEET */}
+      <Animated.View
+        style={[
+          styles.sheetContainer,
+          {
+            paddingBottom: Math.max(insets.bottom + 10, 16),
+            transform: [{ translateY: sheetTranslateY }],
+          },
+        ]}
       >
-        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 20 }}>
+        {/* DRAG HANDLE ZONE (Direct PanResponder — no child TouchableOpacity stealing touch) */}
+        <View {...panResponder.panHandlers} style={styles.dragZone}>
           <View style={styles.handle} />
+          <View style={styles.dragHintRow}>
+            <Ionicons
+              name={isSheetCollapsed ? "chevron-up" : "chevron-down"}
+              size={14}
+              color="#38BDF8"
+            />
+            <Text style={styles.dragHint}>
+              {isSheetCollapsed
+                ? `${vehicle.name} (${resolvedVehicleType}) • ${vehicle.price} — Drag or tap up`
+                : "Drag down or tap to inspect route on map"}
+            </Text>
+          </View>
+        </View>
 
-          {/* LONG DISTANCE WARNING */}
-          {isBicycleTooFar && (
-            <TouchableOpacity
-              onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
-              style={styles.distanceWarningBanner}
-              activeOpacity={0.85}
-            >
-              <Ionicons name="warning" size={18} color="#F59E0B" />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.warningTitle}>
-                  Route is {distanceKm?.toFixed(1)} km — Too far for Bicycle
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={{ flexShrink: 1 }}
+        >
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingBottom: 24 }}
+          >
+            {/* LONG DISTANCE WARNING */}
+            {isBicycleTooFar && (
+              <TouchableOpacity
+                onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
+                style={styles.distanceWarningBanner}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="warning" size={18} color="#F59E0B" />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.warningTitle}>
+                    Route is {distanceKm?.toFixed(1)} km — Too far for Bicycle
+                  </Text>
+                  <Text style={styles.warningSub}>
+                    Tap here to switch to Motorcycle or Car (max{" "}
+                    {MAX_BICYCLE_DISTANCE_KM} km).
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={16} color="#F59E0B" />
+              </TouchableOpacity>
+            )}
+
+            {/* ROUTE CARD */}
+            <View style={styles.routeCard}>
+              <View style={styles.routeRow}>
+                <View style={styles.dotGreen} />
+                <Text style={styles.routeText} numberOfLines={1}>
+                  {route.pickup.name || route.pickup.address}
                 </Text>
-                <Text style={styles.warningSub}>
-                  Tap here to switch to Motorcycle or Car (max {MAX_BICYCLE_DISTANCE_KM} km).
+                <TouchableOpacity onPress={onEditLocations}>
+                  <Ionicons name="pencil" size={14} color="#38BDF8" />
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.routeLine} />
+
+              <View style={styles.routeRow}>
+                <View style={styles.dotRed} />
+                <Text style={styles.routeText} numberOfLines={1}>
+                  {route.dropoff.name || route.dropoff.address}
                 </Text>
               </View>
-              <Ionicons name="chevron-forward" size={16} color="#F59E0B" />
-            </TouchableOpacity>
-          )}
+            </View>
 
-          {/* ROUTE CARD */}
-          <View style={styles.routeCard}>
-            <View style={styles.routeRow}>
-              <View style={styles.dotGreen} />
-              <Text style={styles.routeText} numberOfLines={1}>
-                {route.pickup.name || route.pickup.address}
+            {/* INPUT FIELDS */}
+            <View style={styles.inputSection}>
+              <Text style={styles.sectionTitle}>
+                Sender & Recipient Contacts (Editable)
               </Text>
-              <TouchableOpacity onPress={onEditLocations}>
-                <Ionicons name="pencil" size={14} color="#38BDF8" />
+
+              <View style={styles.inputGroup}>
+                <Text style={styles.inputLabel}>Sender Phone (Prefilled)</Text>
+                <TextInput
+                  style={styles.wideInput}
+                  placeholder="Sender Phone number"
+                  placeholderTextColor="#64748B"
+                  keyboardType="phone-pad"
+                  value={pickupContactPhone}
+                  onChangeText={setPickupContactPhone}
+                />
+              </View>
+
+              <View style={styles.inputGroup}>
+                <Text style={styles.inputLabel}>Recipient Phone</Text>
+                <TextInput
+                  style={styles.wideInput}
+                  placeholder="Enter recipient phone number"
+                  placeholderTextColor="#64748B"
+                  keyboardType="phone-pad"
+                  value={dropoffContactPhone}
+                  onChangeText={setDropoffContactPhone}
+                />
+              </View>
+
+              <View style={styles.inputGroup}>
+                <Text style={styles.inputLabel}>Package Description / Type</Text>
+                <TextInput
+                  style={styles.wideInput}
+                  placeholder="e.g. Documents, Electronics, Fragile"
+                  placeholderTextColor="#64748B"
+                  value={packageType}
+                  onChangeText={setPackageType}
+                />
+              </View>
+            </View>
+
+            {/* VEHICLE + CONFIRM ROW */}
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
+                style={[
+                  styles.vehicleTile,
+                  isBicycleTooFar && { borderColor: "#F59E0B" },
+                ]}
+                activeOpacity={0.8}
+              >
+                <Image
+                  source={getVehicleImage(vehicle)}
+                  style={styles.vehicleThumb}
+                  resizeMode="contain"
+                />
+                <View style={{ marginLeft: 10, flex: 1 }}>
+                  <Text style={styles.vehicleName} numberOfLines={1}>
+                    {vehicle.name}
+                  </Text>
+                  <Text style={styles.vehiclePrice}>{vehicle.price}</Text>
+                </View>
+                <Ionicons name="swap-horizontal" size={14} color="#64748B" />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={handleConfirm}
+                disabled={!good || busy || isBicycleTooFar}
+                activeOpacity={0.85}
+                style={[
+                  styles.confirmButton,
+                  (!good || busy || isBicycleTooFar) && { opacity: 0.45 },
+                ]}
+              >
+                {busy ? (
+                  <ActivityIndicator color="#FFFFFF" size="small" />
+                ) : (
+                  <>
+                    <Text style={styles.confirmText}>
+                      {isBicycleTooFar ? "Switch Vehicle" : "Dispatch Rider"}
+                    </Text>
+                    <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
+                  </>
+                )}
               </TouchableOpacity>
             </View>
-
-            <View style={styles.routeLine} />
-
-            <View style={styles.routeRow}>
-              <View style={styles.dotRed} />
-              <Text style={styles.routeText} numberOfLines={1}>
-                {route.dropoff.name || route.dropoff.address}
-              </Text>
-            </View>
-          </View>
-
-          {/* INPUT FIELDS */}
-          <View style={styles.inputSection}>
-            <Text style={styles.sectionTitle}>Sender & Recipient Contacts (Editable)</Text>
-
-            <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Sender Phone (Prefilled)</Text>
-              <TextInput
-                style={styles.wideInput}
-                placeholder="Sender Phone number"
-                placeholderTextColor="#64748B"
-                keyboardType="phone-pad"
-                value={pickupContactPhone}
-                onChangeText={setPickupContactPhone}
-              />
-            </View>
-
-            <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Recipient Phone</Text>
-              <TextInput
-                style={styles.wideInput}
-                placeholder="Enter recipient phone number"
-                placeholderTextColor="#64748B"
-                keyboardType="phone-pad"
-                value={dropoffContactPhone}
-                onChangeText={setDropoffContactPhone}
-              />
-            </View>
-
-            <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Package Description / Type</Text>
-              <TextInput
-                style={styles.wideInput}
-                placeholder="e.g. Documents, Electronics, Fragile"
-                placeholderTextColor="#64748B"
-                value={packageType}
-                onChangeText={setPackageType}
-              />
-            </View>
-          </View>
-
-          {/* VEHICLE + CONFIRM ROW */}
-          <View style={styles.actionRow}>
-            <TouchableOpacity
-              onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
-              style={[styles.vehicleTile, isBicycleTooFar && { borderColor: "#F59E0B" }]}
-              activeOpacity={0.8}
-            >
-              <Image
-                source={getVehicleImage(vehicle)}
-                style={styles.vehicleThumb}
-                resizeMode="contain"
-              />
-              <View style={{ marginLeft: 10, flex: 1 }}>
-                <Text style={styles.vehicleName} numberOfLines={1}>{vehicle.name}</Text>
-                <Text style={styles.vehiclePrice}>{vehicle.price}</Text>
-              </View>
-              <Ionicons name="swap-horizontal" size={14} color="#64748B" />
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={handleConfirm}
-              disabled={!good || busy || isBicycleTooFar}
-              activeOpacity={0.85}
-              style={[
-                styles.confirmButton,
-                (!good || busy || isBicycleTooFar) && { opacity: 0.45 },
-              ]}
-            >
-              {busy ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
-              ) : (
-                <>
-                  <Text style={styles.confirmText}>
-                    {isBicycleTooFar ? "Switch Vehicle" : "Dispatch Rider"}
-                  </Text>
-                  <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
-                </>
-              )}
-            </TouchableOpacity>
-          </View>
-        </ScrollView>
-      </KeyboardAvoidingView>
+          </ScrollView>
+        </KeyboardAvoidingView>
+      </Animated.View>
     </View>
   );
 }
@@ -563,6 +737,7 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     backgroundColor: "#0B101D",
+    zIndex: 0,
   },
   floatingHeader: {
     position: "absolute",
@@ -649,18 +824,31 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderColor: "#1E293B",
     paddingHorizontal: 18,
-    paddingTop: 10,
-    maxHeight: "72%",
-    elevation: 12,
-    zIndex: 10,
+    paddingTop: 6,
+    maxHeight: "74%",
+    elevation: 16,
+    zIndex: 20,
+  },
+  dragZone: {
+    alignItems: "center",
+    paddingVertical: 10,
   },
   handle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: "#334155",
-    alignSelf: "center",
-    marginBottom: 12,
+    width: 44,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: "#64748B",
+    marginBottom: 6,
+  },
+  dragHintRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  dragHint: {
+    color: "#94A3B8",
+    fontSize: 11,
+    fontWeight: "600",
   },
   distanceWarningBanner: {
     flexDirection: "row",

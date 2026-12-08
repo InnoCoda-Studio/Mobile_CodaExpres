@@ -57,13 +57,12 @@ const RECENT_LOCATIONS = [
 ];
 
 const SPRING_CONFIG = {
-  damping: 25,
-  stiffness: 180,
+  damping: 24,
+  stiffness: 190,
   mass: 0.8,
 };
 
 export default function BottomSheet({
-  bottomOffset,
   maxDrag = -300,
   destination,
   onVehicleSelect,
@@ -76,19 +75,18 @@ export default function BottomSheet({
   const [selectedVehicle, setSelectedVehicle] =
     useState<VehicleType>("Motorbike");
 
-  const bottomSpace = bottomOffset ?? insets.bottom + 12;
-
-  const COLLAPSED_HEIGHT = 415;
+  const MIN_HEIGHT = 175;
+  const DEFAULT_HEIGHT = 435;
   const MAX_HEIGHT = Math.min(
-    screenHeight - insets.top - 20,
-    COLLAPSED_HEIGHT + Math.abs(maxDrag)
+    screenHeight - insets.top - 24,
+    DEFAULT_HEIGHT + Math.abs(maxDrag)
   );
 
-  const sheetHeight = useSharedValue(COLLAPSED_HEIGHT);
-  const startHeight = useSharedValue(COLLAPSED_HEIGHT);
+  const sheetHeight = useSharedValue(DEFAULT_HEIGHT);
+  const startHeight = useSharedValue(DEFAULT_HEIGHT);
 
   const gesture = Gesture.Pan()
-    .activeOffsetY([-8, 8])
+    .activeOffsetY([-6, 6])
     .failOffsetX([-20, 20])
     .onStart(() => {
       startHeight.value = sheetHeight.value;
@@ -96,21 +94,30 @@ export default function BottomSheet({
     .onUpdate((event) => {
       const nextHeight = startHeight.value - event.translationY;
       sheetHeight.value = Math.max(
-        COLLAPSED_HEIGHT,
+        MIN_HEIGHT,
         Math.min(MAX_HEIGHT, nextHeight)
       );
     })
     .onEnd((event) => {
-      const midpoint = (COLLAPSED_HEIGHT + MAX_HEIGHT) / 2;
-      const shouldExpand =
-        event.velocityY < -350 ||
-        (event.velocityY <= 350 && sheetHeight.value > midpoint);
+      const h = sheetHeight.value;
+      let snapTarget = DEFAULT_HEIGHT;
 
-      sheetHeight.value = withSpring(
-        shouldExpand ? MAX_HEIGHT : COLLAPSED_HEIGHT,
-        SPRING_CONFIG
-      );
+      if (event.velocityY > 450 || h < (MIN_HEIGHT + DEFAULT_HEIGHT) / 2) {
+        snapTarget = MIN_HEIGHT;
+      } else if (
+        event.velocityY < -450 ||
+        h > (DEFAULT_HEIGHT + MAX_HEIGHT) / 2
+      ) {
+        snapTarget = MAX_HEIGHT;
+      }
+
+      sheetHeight.value = withSpring(snapTarget, SPRING_CONFIG);
     });
+
+  const toggleCollapse = () => {
+    const next = sheetHeight.value > MIN_HEIGHT + 40 ? MIN_HEIGHT : DEFAULT_HEIGHT;
+    sheetHeight.value = withSpring(next, SPRING_CONFIG);
+  };
 
   const animatedStyle = useAnimatedStyle(() => ({
     height: sheetHeight.value,
@@ -122,23 +129,21 @@ export default function BottomSheet({
   };
 
   return (
-   <Animated.View
+    <Animated.View
       style={[
         {
           position: "absolute",
           left: 0,
           right: 0,
-          bottom: 0, 
-          // height: sheetHeight,
+          bottom: 0,
           backgroundColor: "#090D16",
           borderTopLeftRadius: 30,
           borderTopRightRadius: 30,
           borderTopWidth: 1,
           borderTopColor: "#334155",
           paddingHorizontal: 20,
-          paddingTop: 12,
-          // 🟢 Add extra bottom padding to push content up while the background covers the bottom edge
-          paddingBottom: insets.bottom + 16, 
+          paddingTop: 10,
+          paddingBottom: 6,
           overflow: "hidden",
           elevation: 20,
           shadowColor: "#000",
@@ -150,29 +155,37 @@ export default function BottomSheet({
     >
       {/* DRAG HEADER */}
       <GestureDetector gesture={gesture}>
-        <View style={{ paddingBottom: 12 }}>
-          <View
-            style={{
-              width: 64,
-              height: 5,
-              borderRadius: 10,
-              backgroundColor: "#475569",
-              alignSelf: "center",
-              marginBottom: 16,
-            }}
-          />
+        <View style={{ paddingBottom: 10 }}>
+          <TouchableOpacity
+            onPress={toggleCollapse}
+            activeOpacity={0.8}
+            style={{ alignItems: "center", marginBottom: 10 }}
+          >
+            <View
+              style={{
+                width: 64,
+                height: 5,
+                borderRadius: 10,
+                backgroundColor: "#64748B",
+                marginBottom: 4,
+              }}
+            />
+            <Text style={{ color: "#94A3B8", fontSize: 10, fontWeight: "600" }}>
+              Drag up or down • Tap handle to toggle map view
+            </Text>
+          </TouchableOpacity>
 
           <View className="flex-row items-center justify-between">
             <View>
-              <Text className="text-white text-2xl font-bold">
+              <Text className="text-white text-xl font-bold">
                 Ready, set, ride.
               </Text>
-              <Text className="text-slate-400 text-xs mt-1">
-                Choose your delivery vehicle
+              <Text className="text-slate-400 text-xs mt-0.5">
+                {selectedVehicle} • Choose delivery route
               </Text>
             </View>
 
-            <View className="bg-slate-800 rounded-full px-3 py-2 flex-row items-center">
+            <View className="bg-slate-800 rounded-full px-3 py-1.5 flex-row items-center">
               <View className="w-2 h-2 rounded-full bg-emerald-500 mr-2" />
               <Text className="text-white text-xs font-semibold">
                 Available
@@ -185,7 +198,7 @@ export default function BottomSheet({
       {/* SCROLLABLE CONTENT */}
       <ScrollView
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingBottom: bottomSpace + 20 }}
+        contentContainerStyle={{ paddingBottom: 12 }}
         showsVerticalScrollIndicator={false}
         nestedScrollEnabled
       >
@@ -194,7 +207,7 @@ export default function BottomSheet({
           horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={{ paddingVertical: 4 }}
-          style={{ marginBottom: 16 }}
+          style={{ marginBottom: 14 }}
         >
           {VEHICLES.map((vehicle) => {
             const isSelected = selectedVehicle === vehicle.name;
@@ -205,8 +218,8 @@ export default function BottomSheet({
                 onPress={() => selectVehicle(vehicle.name)}
                 activeOpacity={0.85}
                 style={{
-                  width: 116,
-                  minHeight: 132,
+                  width: 112,
+                  minHeight: 124,
                   marginRight: 10,
                   borderRadius: 18,
                   padding: 10,
@@ -235,7 +248,7 @@ export default function BottomSheet({
 
                 <Image
                   source={vehicle.image}
-                  style={{ width: 70, height: 65 }}
+                  style={{ width: 64, height: 56 }}
                   resizeMode="contain"
                 />
 
@@ -251,16 +264,16 @@ export default function BottomSheet({
           })}
         </ScrollView>
 
-        {/* 🟢 HIGH-VISIBILITY DESTINATION SEARCH CTA */}
+        {/* DESTINATION SEARCH CTA */}
         <TouchableOpacity
           onPress={onSearchPress}
           activeOpacity={0.9}
-          className="flex-row items-center rounded-2xl px-4 py-4 mb-5 shadow-lg"
+          className="flex-row items-center rounded-2xl px-4 py-3.5 mb-4 shadow-lg"
           style={{
-            backgroundColor: "#161D31", // Richer high-contrast surface tint
+            backgroundColor: "#161D31",
             borderWidth: 2,
-            borderColor: "#FF2D55",     // Vibrant glowing crimson border
-            minHeight: 70,
+            borderColor: "#FF2D55",
+            minHeight: 64,
             shadowColor: "#E11D48",
             shadowOffset: { width: 0, height: 4 },
             shadowOpacity: 0.3,
@@ -271,18 +284,18 @@ export default function BottomSheet({
           <View
             className="items-center justify-center shadow-md"
             style={{
-              width: 46,
-              height: 46,
+              width: 42,
+              height: 42,
               borderRadius: 14,
               backgroundColor: "#E11D48",
             }}
           >
-            <Ionicons name="search" size={24} color="#FFFFFF" />
+            <Ionicons name="search" size={22} color="#FFFFFF" />
           </View>
 
-          <View className="flex-1 ml-3.5">
+          <View className="flex-1 ml-3">
             <Text
-              className="text-white text-lg font-extrabold tracking-wide"
+              className="text-white text-base font-extrabold tracking-wide"
               numberOfLines={1}
             >
               {destination || "Where to?"}
@@ -292,13 +305,13 @@ export default function BottomSheet({
             </Text>
           </View>
 
-          <View className="w-9 h-9 rounded-full bg-rose-500/20 items-center justify-center mr-1">
-            <Ionicons name="arrow-forward" size={20} color="#FF2D55" />
+          <View className="w-8 h-8 rounded-full bg-rose-500/20 items-center justify-center mr-1">
+            <Ionicons name="arrow-forward" size={18} color="#FF2D55" />
           </View>
         </TouchableOpacity>
 
         {/* RECENT LOCATIONS */}
-        <View className="flex-row justify-between items-center mb-3">
+        <View className="flex-row justify-between items-center mb-2.5">
           <Text className="text-white font-bold text-sm">
             Recent locations
           </Text>
@@ -310,17 +323,17 @@ export default function BottomSheet({
             key={location.id}
             onPress={() => onLocationPress?.(location.name)}
             activeOpacity={0.8}
-            className="flex-row items-center py-3 border-b border-slate-800"
+            className="flex-row items-center py-2.5 border-b border-slate-800"
           >
-            <View className="w-10 h-10 rounded-xl bg-slate-800 items-center justify-center">
-              <Ionicons name="location-outline" size={20} color="#E11D48" />
+            <View className="w-9 h-9 rounded-xl bg-slate-800 items-center justify-center">
+              <Ionicons name="location-outline" size={18} color="#E11D48" />
             </View>
 
             <View className="flex-1 ml-3">
               <Text className="text-white font-semibold text-sm">
                 {location.name}
               </Text>
-              <Text className="text-slate-400 text-xs mt-1">
+              <Text className="text-slate-400 text-xs mt-0.5">
                 {location.address}
               </Text>
             </View>
