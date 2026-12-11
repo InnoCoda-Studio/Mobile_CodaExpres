@@ -112,6 +112,10 @@ export default function FindingRiderScreen() {
   const rotateAnim = useRef(new Animated.Value(0)).current;
   const bounceAnim = useRef(new Animated.Value(1)).current;
   const sweepBarAnim = useRef(new Animated.Value(0)).current;
+  const [isCancelling, setIsCancelling] = useState(false);
+
+
+
 
   useEffect(() => {
     const startInfiniteRing = (animVal: Animated.Value) => {
@@ -390,13 +394,17 @@ export default function FindingRiderScreen() {
   };
 
   const handleCancelRequest = async () => {
-    try {
-      await api.patch(`/orders/${orderId}/status/`, { status: "CANCELLED" });
-    } catch (err) {
-      console.log("Cancel order error:", err);
-    }
+  if (isCancelling) return;
+  setIsCancelling(true);
+  try {
+    await api.patch(`/orders/${orderId}/status/`, { status: "CANCELLED" });
+  } catch (err) {
+    console.log("Cancel order error:", err);
+  } finally {
+    setIsCancelling(false);
     navigation.goBack();
-  };
+  }
+};
 
   const spin = rotateAnim.interpolate({
     inputRange: [0, 1],
@@ -674,14 +682,16 @@ export default function FindingRiderScreen() {
             </View>
 
             <TouchableOpacity
-              onPress={handleCancelRequest}
-              className="bg-[#E11D48] rounded-2xl py-3.5 items-center justify-center shadow-lg"
-              activeOpacity={0.85}
-            >
-              <Text className="text-white font-black text-sm">
-                Cancel request
-              </Text>
+                onPress={handleCancelRequest}
+                disabled={isCancelling}
+                className="bg-[#E11D48] rounded-2xl py-3.5 items-center justify-center shadow-lg"
+                activeOpacity={0.85}
+              >
+                <Text className="text-white font-black text-sm">
+                  {isCancelling ? "Cancelling..." : "Cancel request"}
+                </Text>
             </TouchableOpacity>
+
           </View>
         )}
       </View>
