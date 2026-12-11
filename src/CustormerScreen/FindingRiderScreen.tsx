@@ -29,7 +29,6 @@ type MatchedRider = {
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
 
-// Accurate Lagos distance pricing calculator (matches RideOptionsScreen tiers)
 const calculateFareFromDistance = (
   distanceKm: number,
   vehicleType: string = "motorcycle"
@@ -68,9 +67,8 @@ export default function FindingRiderScreen() {
   const orderId = params.orderId || "1";
   const pickupName = params.pickup || "Current Location";
   const dropoffName = params.dropoff || "Destination";
-  const vehicleType = params.vehicleId || params.vehicleType || "motorcycle";
+  const vehicleType = params.vehicleType || params.vehicleId || "MOTORCYCLE";
 
-  // Extract coordinates if passed from DeliveryReviewScreen
   const pickupCoords: [number, number] =
     Array.isArray(params.pickupCoords) && params.pickupCoords.length === 2
       ? params.pickupCoords
@@ -80,14 +78,12 @@ export default function FindingRiderScreen() {
       ? params.dropoffCoords
       : null;
 
-  // 1. Parse dynamic price passed directly from DeliveryReviewScreen
   const passedNumeric = Number(params.numericPrice) || 0;
   const parsedRouteFare =
     passedNumeric > 0
       ? passedNumeric
       : Number(String(params.price || "").replace(/[^0-9.]/g, "")) || 0;
 
-  // 2. If distanceKm was passed, pre-calculate accurate fare immediately
   const initialDistanceKm = Number(params.distanceKm) || 0;
   const initialCalculatedFare =
     parsedRouteFare > 0
@@ -108,10 +104,8 @@ export default function FindingRiderScreen() {
   const [matchedRider, setMatchedRider] = useState<MatchedRider | null>(null);
   const [isUpdatingFare, setIsUpdatingFare] = useState(false);
 
-  // Prevents background polling from overwriting manual + / - fare bids or exact passed prices
   const userModifiedFareRef = useRef<boolean>(false);
 
-  // Continuous Infinite Radar & Sweep Animation Drivers
   const pulse1 = useRef(new Animated.Value(0)).current;
   const pulse2 = useRef(new Animated.Value(0)).current;
   const pulse3 = useRef(new Animated.Value(0)).current;
@@ -191,7 +185,6 @@ export default function FindingRiderScreen() {
     };
   }, []);
 
-  // Immediately sync the exact passed price to Django on mount so backend matches UI
   useEffect(() => {
     if (initialCalculatedFare > 0) {
       api
@@ -204,7 +197,6 @@ export default function FindingRiderScreen() {
     }
   }, [orderId, initialCalculatedFare]);
 
-  // Fallback Mapbox Distance Calculation if price wasn't passed in params
   useEffect(() => {
     if (fareSynced || !dropoffCoords || !MAPBOX_TOKEN) return;
 
@@ -234,7 +226,6 @@ export default function FindingRiderScreen() {
     computeExactRoutePrice();
   }, [fareSynced, dropoffCoords, pickupCoords, vehicleType, fareAmount]);
 
-  // Real Django Backend Polling Loop (Guarded against overwriting passed fare)
   useEffect(() => {
     if (matchedRider) return;
 
@@ -277,7 +268,6 @@ export default function FindingRiderScreen() {
           );
         }
 
-        // Only apply backendFare if we didn't already receive an exact fare from route params
         if (backendFare > 0 && !userModifiedFareRef.current && !isUpdatingFare) {
           if (initialCalculatedFare === 0 && fareAmount === 0) {
             if (baseFare === 0) setBaseFare(backendFare);
@@ -286,15 +276,34 @@ export default function FindingRiderScreen() {
           }
         }
 
-        if (data.status === "ACCEPTED" && data.rider) {
+        const currentStatus = String(
+          orderObj.status || data.status || ""
+        ).toUpperCase();
+        const riderObj = orderObj.rider || data.rider;
+
+        if (
+          [
+            "ACCEPTED",
+            "ARRIVED_PICKUP",
+            "PICKED_UP",
+            "IN_TRANSIT",
+          ].includes(currentStatus) &&
+          riderObj
+        ) {
           setMatchedRider({
-            name: data.rider.full_name || "Assigned Rider",
-            phone: data.rider.phone_number || "",
-            rating: String(data.rider.rating || "4.9"),
-            trips: Number(data.rider.total_trips || 120),
-            vehicle: data.rider.vehicle_model || "Dispatch Bike",
-            plate: data.rider.plate_number || "LAGOS-CDX",
-            eta: data.rider.eta || "2 mins away",
+            name:
+              riderObj.full_name ||
+              `${riderObj.first_name || ""} ${riderObj.last_name || ""}`.trim() ||
+              "Assigned Rider",
+            phone: riderObj.phone_number || "",
+            rating: String(riderObj.rating || "4.9"),
+            trips: Number(riderObj.total_trips || 0),
+            vehicle:
+              riderObj.vehicle_model ||
+              riderObj.vehicle_type ||
+              "Dispatch Vehicle",
+            plate: riderObj.plate_number || "LAGOS-CDX",
+            eta: riderObj.eta || "2 mins away",
           });
         }
       } catch (err) {
@@ -327,7 +336,6 @@ export default function FindingRiderScreen() {
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   };
 
-  // Sync dynamic fare updates straight to Django Order model
   const syncFareToBackend = async (newFare: number, showToast = false) => {
     userModifiedFareRef.current = true;
     setFareAmount(newFare);
@@ -432,7 +440,6 @@ export default function FindingRiderScreen() {
 
   return (
     <View className="flex-1 bg-[#06090F]">
-      {/* 1. MAPBOX MAP WITH CONTINUOUS RADAR & BRANDED CENTER MARKER */}
       <View className="absolute inset-0 bg-[#0B101D]">
         <Mapbox.MapView
           style={{ flex: 1 }}
@@ -455,7 +462,6 @@ export default function FindingRiderScreen() {
               {renderPulseRing(pulse2, "ring2")}
               {renderPulseRing(pulse3, "ring3")}
 
-              {/* Continuous 360° Radar Scanner Ring */}
               <Animated.View
                 style={{
                   position: "absolute",
@@ -470,7 +476,6 @@ export default function FindingRiderScreen() {
                 }}
               />
 
-              {/* Branded Center Image Marker */}
               <Animated.View
                 style={{ transform: [{ scale: bounceAnim }] }}
                 className={`w-16 h-16 rounded-full bg-[#090D16] border-2 ${
@@ -490,7 +495,6 @@ export default function FindingRiderScreen() {
         </Mapbox.MapView>
       </View>
 
-      {/* 2. TOP STATUS BADGE */}
       <View
         className="absolute left-5 right-5 z-10 flex-row items-center justify-between bg-slate-950/90 border border-slate-800 px-4 py-3 rounded-2xl shadow-xl"
         style={{ top: insets.top + 10 }}
@@ -516,7 +520,6 @@ export default function FindingRiderScreen() {
         </View>
       </View>
 
-      {/* 3. BOTTOM SHEET */}
       <View
         className="absolute bottom-0 left-0 right-0 bg-[#090D16] rounded-t-[32px] border-t border-slate-800 px-5 pt-3 shadow-2xl z-10"
         style={{ paddingBottom: Math.max(insets.bottom + 10, 20) }}
@@ -524,7 +527,6 @@ export default function FindingRiderScreen() {
         <View className="w-12 h-1.5 rounded-full bg-slate-700 self-center mb-4" />
 
         {matchedRider ? (
-          /* --- RIDER ACCEPTED VIEW --- */
           <View>
             <View className="items-center mb-4">
               <View className="bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 rounded-full mb-2">
@@ -561,6 +563,10 @@ export default function FindingRiderScreen() {
               onPress={() => {
                 navigation.navigate("DeliveryTracking", {
                   orderId,
+                  dropoffPin: params.dropoffPin,
+                  pickupCoords,
+                  dropoffCoords,
+                  price: `₦${fareAmount.toLocaleString("en-NG")}`,
                   serviceType: "delivery",
                 });
               }}
@@ -573,7 +579,6 @@ export default function FindingRiderScreen() {
             </TouchableOpacity>
           </View>
         ) : (
-          /* --- CONTINUOUS SEARCHING VIEW --- */
           <View>
             <View className="flex-row items-center justify-between mb-2">
               <View>
@@ -592,7 +597,6 @@ export default function FindingRiderScreen() {
               </Text>
             </View>
 
-            {/* Continuous Sliding Laser Progress Bar */}
             <View className="w-full h-1.5 bg-slate-800 rounded-full my-3 overflow-hidden">
               <Animated.View
                 style={{
@@ -605,7 +609,6 @@ export default function FindingRiderScreen() {
               />
             </View>
 
-            {/* REAL FARE ADJUSTMENT BOX */}
             <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3 mb-3 flex-row items-center justify-between">
               <TouchableOpacity
                 onPress={handleDecreaseFare}
@@ -635,7 +638,6 @@ export default function FindingRiderScreen() {
               </TouchableOpacity>
             </View>
 
-            {/* WAITING TOO LONG? QUICK BOOST BUTTON */}
             {secondsElapsed > 15 && fareSynced && (
               <TouchableOpacity
                 onPress={handleBoostFare}
@@ -650,7 +652,6 @@ export default function FindingRiderScreen() {
               </TouchableOpacity>
             )}
 
-            {/* ROUTE INFO */}
             <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3 mb-3">
               <View className="flex-row items-center mb-2">
                 <View className="w-2.5 h-2.5 rounded-full bg-emerald-500 mr-3" />
@@ -672,7 +673,6 @@ export default function FindingRiderScreen() {
               </View>
             </View>
 
-            {/* CANCEL REQUEST */}
             <TouchableOpacity
               onPress={handleCancelRequest}
               className="bg-[#E11D48] rounded-2xl py-3.5 items-center justify-center shadow-lg"

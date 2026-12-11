@@ -55,6 +55,7 @@ type Props = {
     vehicleType: DjangoVehicleType;
     required_vehicle: DjangoVehicleType;
     distanceKm: number | null;
+    durationMin: number | null;
   }) => void | Promise<void>;
 };
 
@@ -66,6 +67,7 @@ type RouteGeometry = {
 };
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
+const PROFILE_CACHE_KEY = "coda_cached_user_profile";
 const MAX_BICYCLE_DISTANCE_KM = 8.0;
 const SCREEN_HEIGHT = Dimensions.get("window").height;
 const SHEET_COLLAPSED_OFFSET = Math.round(SCREEN_HEIGHT * 0.46);
@@ -149,9 +151,9 @@ export default function DeliveryReviewScreen({
   const [distanceKm, setDistanceKm] = useState<number | null>(null);
   const [durationMin, setDurationMin] = useState<number | null>(null);
 
-  const [pickupContactName, setPickupContactName] = useState("Sender");
+  const [pickupContactName, setPickupContactName] = useState("");
   const [pickupContactPhone, setPickupContactPhone] = useState("");
-  const [dropoffContactName, setDropoffContactName] = useState("Recipient");
+  const [dropoffContactName, setDropoffContactName] = useState("");
   const [dropoffContactPhone, setDropoffContactPhone] = useState("");
   const [packageType, setPackageType] = useState("Standard Parcel");
   const [descriptions, setDescriptions] = useState("");
@@ -168,7 +170,6 @@ export default function DeliveryReviewScreen({
   const validDropoff = isValidCoordinates(dropoff);
   const good = validPickup && validDropoff;
 
-  // Draggable sheet state (no nested TouchableOpacity stealing pan gestures)
   const sheetTranslateY = useRef(new Animated.Value(0)).current;
   const currentTranslateRef = useRef(0);
   const dragStartOffset = useRef(0);
@@ -222,7 +223,6 @@ export default function DeliveryReviewScreen({
           sheetTranslateY.setValue(nextY);
         },
         onPanResponderRelease: (_, g) => {
-          // Treat a short tap (< 6px drag) as a toggle
           if (Math.abs(g.dy) < 6 && Math.abs(g.dx) < 6) {
             animateSheet(!isCollapsedRef.current);
             return;
@@ -256,22 +256,37 @@ export default function DeliveryReviewScreen({
   useEffect(() => {
     async function loadUserProfile() {
       try {
+        const cachedProfile = await AsyncStorage.getItem(PROFILE_CACHE_KEY);
+        const legacyProfile = await AsyncStorage.getItem("@codaexpress_user_profile");
         const storedPhone = await AsyncStorage.getItem("@codaexpress_user_phone");
-        const storedUser = await AsyncStorage.getItem("@codaexpress_user_profile");
         const tokenPhone = await AsyncStorage.getItem("phone_number");
 
-        if (storedPhone) {
-          setPickupContactPhone(storedPhone);
-        } else if (tokenPhone) {
-          setPickupContactPhone(tokenPhone);
-        } else if (storedUser) {
-          const parsed = JSON.parse(storedUser);
-          if (parsed.phone_number) {
-            setPickupContactPhone(parsed.phone_number);
-          }
+        const rawProfile = cachedProfile || legacyProfile;
+        if (rawProfile) {
+          const parsed = JSON.parse(rawProfile);
+          const userObj = parsed?.user ? { ...parsed, ...parsed.user } : parsed;
+          const cp = userObj?.customer_profile || {};
+
+          const fullName = `${userObj?.first_name || cp?.first_name || ""} ${
+            userObj?.last_name || cp?.last_name || ""
+          }`.trim();
+          const phone =
+            userObj?.phone_number ||
+            cp?.phone_number ||
+            storedPhone ||
+            tokenPhone ||
+            "";
+
+          if (fullName) setPickupContactName(fullName);
+          if (phone) setPickupContactPhone(phone);
+          return;
+        }
+
+        if (storedPhone || tokenPhone) {
+          setPickupContactPhone(storedPhone || tokenPhone || "");
         }
       } catch (err) {
-        console.log("Failed to load user phone from storage:", err);
+        console.log("Failed to load user profile from storage:", err);
       }
     }
     loadUserProfile();
@@ -350,10 +365,10 @@ export default function DeliveryReviewScreen({
         const bestRoute = data.routes[0];
         if (controller.signal.aborted) return;
 
-        const km = bestRoute.distance / 1000;
+        const km = Number((bestRoute.distance / 1000).toFixed(2));
         setRouteGeometry(bestRoute.geometry);
         setDistanceKm(km);
-        setDurationMin(bestRoute.duration / 60);
+        setDurationMin(Math.ceil(bestRoute.duration / 60));
 
         if (resolvedVehicleType === "BICYCLE" && km > MAX_BICYCLE_DISTANCE_KM) {
           Alert.alert(
@@ -380,7 +395,7 @@ export default function DeliveryReviewScreen({
 
     fetchRoute();
     return () => controller.abort();
-  }, [good, pickup, dropoff, resolvedVehicleType]);
+  }, [good, pickup, dropoff, resolvedVehicleType, onChangeVehicle, onBack]);
 
   const handleConfirm = async () => {
     if (!good || busy || confirmationLocked.current) return;
@@ -408,13 +423,21 @@ export default function DeliveryReviewScreen({
       return;
     }
 
+    if (!dropoffContactName.trim()) {
+      Alert.alert(
+        "Missing Recipient Name",
+        "Please enter the recipient's name so the rider knows who to deliver to."
+      );
+      return;
+    }
+
     confirmationLocked.current = true;
     setBusy(true);
 
     const payload = {
       pickupContactName: pickupContactName.trim() || "Sender",
       pickupContactPhone: pickupContactPhone.trim(),
-      dropoffContactName: dropoffContactName.trim() || "Recipient",
+      dropoffContactName: dropoffContactName.trim(),
       dropoffContactPhone: dropoffContactPhone.trim(),
       packageType: packageType.trim() || "Standard Parcel",
       descriptions:
@@ -426,6 +449,7 @@ export default function DeliveryReviewScreen({
       vehicleType: resolvedVehicleType,
       required_vehicle: resolvedVehicleType,
       distanceKm,
+      durationMin,
     };
 
     console.log("Dispatching customer vehicle booking:", payload);
@@ -538,7 +562,7 @@ export default function DeliveryReviewScreen({
             {routeLoading
               ? "Calculating route..."
               : distanceKm !== null && durationMin !== null
-              ? `${distanceKm.toFixed(1)} km • ${Math.ceil(durationMin)} mins`
+              ? `${distanceKm.toFixed(1)} km • ${durationMin} mins`
               : "Review Route"}
           </Text>
         </View>
@@ -562,7 +586,6 @@ export default function DeliveryReviewScreen({
           },
         ]}
       >
-        {/* DRAG HANDLE ZONE (Direct PanResponder — no child TouchableOpacity stealing touch) */}
         <View {...panResponder.panHandlers} style={styles.dragZone}>
           <View style={styles.handle} />
           <View style={styles.dragHintRow}>
@@ -588,7 +611,13 @@ export default function DeliveryReviewScreen({
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={{ paddingBottom: 24 }}
           >
-            {/* LONG DISTANCE WARNING */}
+            {routeError && (
+              <View style={styles.routeErrorBanner}>
+                <Ionicons name="alert-circle" size={16} color="#FB7185" />
+                <Text style={styles.routeErrorText}>{routeError}</Text>
+              </View>
+            )}
+
             {isBicycleTooFar && (
               <TouchableOpacity
                 onPress={() => (onChangeVehicle ? onChangeVehicle() : onBack())}
@@ -634,41 +663,80 @@ export default function DeliveryReviewScreen({
             {/* INPUT FIELDS */}
             <View style={styles.inputSection}>
               <Text style={styles.sectionTitle}>
-                Sender & Recipient Contacts (Editable)
+                Sender & Recipient Details
               </Text>
 
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Sender Phone (Prefilled)</Text>
-                <TextInput
-                  style={styles.wideInput}
-                  placeholder="Sender Phone number"
-                  placeholderTextColor="#64748B"
-                  keyboardType="phone-pad"
-                  value={pickupContactPhone}
-                  onChangeText={setPickupContactPhone}
-                />
+              <View style={styles.rowInputs}>
+                <View style={[styles.inputGroup, { flex: 1 }]}>
+                  <Text style={styles.inputLabel}>Sender Name</Text>
+                  <TextInput
+                    style={styles.wideInput}
+                    placeholder="Sender name"
+                    placeholderTextColor="#64748B"
+                    value={pickupContactName}
+                    onChangeText={setPickupContactName}
+                  />
+                </View>
+
+                <View style={[styles.inputGroup, { flex: 1 }]}>
+                  <Text style={styles.inputLabel}>Sender Phone</Text>
+                  <TextInput
+                    style={styles.wideInput}
+                    placeholder="Sender phone"
+                    placeholderTextColor="#64748B"
+                    keyboardType="phone-pad"
+                    value={pickupContactPhone}
+                    onChangeText={setPickupContactPhone}
+                  />
+                </View>
+              </View>
+
+              <View style={styles.rowInputs}>
+                <View style={[styles.inputGroup, { flex: 1 }]}>
+                  <Text style={styles.inputLabel}>Recipient Name</Text>
+                  <TextInput
+                    style={styles.wideInput}
+                    placeholder="Recipient name"
+                    placeholderTextColor="#64748B"
+                    value={dropoffContactName}
+                    onChangeText={setDropoffContactName}
+                  />
+                </View>
+
+                <View style={[styles.inputGroup, { flex: 1 }]}>
+                  <Text style={styles.inputLabel}>Recipient Phone</Text>
+                  <TextInput
+                    style={styles.wideInput}
+                    placeholder="Recipient phone"
+                    placeholderTextColor="#64748B"
+                    keyboardType="phone-pad"
+                    value={dropoffContactPhone}
+                    onChangeText={setDropoffContactPhone}
+                  />
+                </View>
               </View>
 
               <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Recipient Phone</Text>
+                <Text style={styles.inputLabel}>Package Type</Text>
                 <TextInput
                   style={styles.wideInput}
-                  placeholder="Enter recipient phone number"
-                  placeholderTextColor="#64748B"
-                  keyboardType="phone-pad"
-                  value={dropoffContactPhone}
-                  onChangeText={setDropoffContactPhone}
-                />
-              </View>
-
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Package Description / Type</Text>
-                <TextInput
-                  style={styles.wideInput}
-                  placeholder="e.g. Documents, Electronics, Fragile"
+                  placeholder="e.g. Documents, Electronics, Food, Fragile"
                   placeholderTextColor="#64748B"
                   value={packageType}
                   onChangeText={setPackageType}
+                />
+              </View>
+
+              <View style={styles.inputGroup}>
+                <Text style={styles.inputLabel}>
+                  Delivery Notes / Instructions (Optional)
+                </Text>
+                <TextInput
+                  style={styles.wideInput}
+                  placeholder="Gate code, landmark, or handling note for rider"
+                  placeholderTextColor="#64748B"
+                  value={descriptions}
+                  onChangeText={setDescriptions}
                 />
               </View>
             </View>
@@ -825,7 +893,7 @@ const styles = StyleSheet.create({
     borderColor: "#1E293B",
     paddingHorizontal: 18,
     paddingTop: 6,
-    maxHeight: "74%",
+    maxHeight: "76%",
     elevation: 16,
     zIndex: 20,
   },
@@ -849,6 +917,23 @@ const styles = StyleSheet.create({
     color: "#94A3B8",
     fontSize: 11,
     fontWeight: "600",
+  },
+  routeErrorBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "rgba(225, 29, 72, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(225, 29, 72, 0.4)",
+    borderRadius: 14,
+    padding: 10,
+    marginBottom: 10,
+    gap: 8,
+  },
+  routeErrorText: {
+    color: "#FDA4AF",
+    fontSize: 12,
+    fontWeight: "600",
+    flex: 1,
   },
   distanceWarningBanner: {
     flexDirection: "row",
@@ -919,6 +1004,10 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     marginBottom: 10,
     letterSpacing: 0.5,
+  },
+  rowInputs: {
+    flexDirection: "row",
+    gap: 10,
   },
   inputGroup: {
     marginBottom: 10,

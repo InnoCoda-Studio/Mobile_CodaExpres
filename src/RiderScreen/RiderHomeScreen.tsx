@@ -52,13 +52,13 @@ type Props = {
   onSimulateIncomingOrder?: (order?: IncomingDispatchOrder) => void;
 };
 
-type RoutePreviewState = {
+type RouteOverlayState = {
   pickupCoords: [number, number] | null;
   dropoffCoords: [number, number] | null;
-  toPickupGeoJSON: GeoJSON.Feature<GeoJSON.LineString> | null;
-  toDropoffGeoJSON: GeoJSON.Feature<GeoJSON.LineString> | null;
-  pickupDistanceLabel: string;
-  dropoffDistanceLabel: string;
+  toPickupLine: GeoJSON.Feature<GeoJSON.LineString> | null;
+  toDropoffLine: GeoJSON.Feature<GeoJSON.LineString> | null;
+  pickupDistanceText: string;
+  dropoffDistanceText: string;
 };
 
 function parseNumeric(val: unknown, fallback = 0): number {
@@ -116,19 +116,16 @@ function extractCoordPair(
     }
   }
 
-  if (lat !== null && lng !== null) {
-    return [lng, lat];
-  }
-  return null;
+  return lat !== null && lng !== null ? [lng, lat] : null;
 }
 
-async function geocodeAddressLagos(
-  address: string
+async function geocodeLagosPlace(
+  queryText: string
 ): Promise<[number, number] | null> {
-  if (!token || !address.trim()) return null;
+  if (!token || !queryText.trim()) return null;
   try {
-    const query = encodeURIComponent(`${address}, Lagos, Nigeria`);
-    const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${query}.json?access_token=${token}&country=ng&limit=1&proximity=3.505,6.4698`;
+    const encoded = encodeURIComponent(`${queryText}, Lagos, Nigeria`);
+    const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${encoded}.json?access_token=${token}&country=ng&limit=1&proximity=3.505,6.4698`;
     const res = await fetch(url);
     const data = await res.json();
     const center = data?.features?.[0]?.center;
@@ -136,45 +133,45 @@ async function geocodeAddressLagos(
       return [Number(center[0]), Number(center[1])];
     }
   } catch {
-    // Fallback handled gracefully
+    // Graceful fallback if offline
   }
   return null;
 }
 
-async function fetchRouteSegment(
-  from: [number, number],
-  to: [number, number]
+async function buildLegRoute(
+  start: [number, number],
+  end: [number, number]
 ): Promise<{
   geometry: GeoJSON.LineString;
-  distanceKm: number;
-  durationMins: number;
+  label: string;
 }> {
   if (token) {
     try {
-      const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${from[0]},${from[1]};${to[0]},${to[1]}?geometries=geojson&overview=full&access_token=${token}`;
+      const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${start[0]},${start[1]};${end[0]},${end[1]}?geometries=geojson&overview=full&access_token=${token}`;
       const res = await fetch(url);
       const data = await res.json();
       const route = data?.routes?.[0];
       if (route?.geometry?.coordinates?.length) {
+        const km = Number(route.distance || 0) / 1000;
+        const mins = Math.max(1, Math.round(Number(route.duration || 0) / 60));
         return {
           geometry: route.geometry,
-          distanceKm: Number(route.distance || 0) / 1000,
-          durationMins: Math.max(1, Math.round(Number(route.duration || 0) / 60)),
+          label: `${km.toFixed(1)} km • ${mins} min`,
         };
       }
     } catch {
-      // Fallback to straight-line estimate below
+      // Fallback below
     }
   }
 
-  const km = haversineKm(from, to);
+  const km = haversineKm(start, end);
+  const mins = Math.max(2, Math.round((km / 22) * 60));
   return {
     geometry: {
       type: "LineString",
-      coordinates: [from, to],
+      coordinates: [start, end],
     },
-    distanceKm: km,
-    durationMins: Math.max(2, Math.round((km / 22) * 60)),
+    label: `${km.toFixed(1)} km • ${mins} min`,
   };
 }
 
@@ -298,15 +295,15 @@ export default function RiderHomeScreen({
   ]);
   const [incomingOrder, setIncomingOrder] =
     useState<IncomingDispatchOrder | null>(null);
-  const [routePreview, setRoutePreview] = useState<RoutePreviewState>({
+  const [routeOverlay, setRouteOverlay] = useState<RouteOverlayState>({
     pickupCoords: null,
     dropoffCoords: null,
-    toPickupGeoJSON: null,
-    toDropoffGeoJSON: null,
-    pickupDistanceLabel: "Calculating...",
-    dropoffDistanceLabel: "Calculating...",
+    toPickupLine: null,
+    toDropoffLine: null,
+    pickupDistanceText: "",
+    dropoffDistanceText: "",
   });
-  const [timeLeft, setTimeLeft] = useState(20);
+  const [timeLeft, setTimeLeft] = useState(15);
   const [isActionSubmitting, setIsActionSubmitting] = useState(false);
 
   const pulseAnim = useRef(new Animated.Value(0)).current;
@@ -316,10 +313,9 @@ export default function RiderHomeScreen({
   const appStateRef = useRef(AppState.currentState);
   const declinedIdsRef = useRef<Set<string>>(new Set());
 
-  // Send live GPS heartbeat to PATCH /api/riders/location/ every 5s when online
+  // Push live GPS heartbeat every 5s when rider is online
   useRiderLocationHeartbeat({ isOnline, intervalMs: 5000 });
 
-  // Center map on rider's real GPS location
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -330,18 +326,18 @@ export default function RiderHomeScreen({
           accuracy: Location.Accuracy.Balanced,
         });
         if (!mounted) return;
-        const nextCoords: [number, number] = [
+        const next: [number, number] = [
           pos.coords.longitude,
           pos.coords.latitude,
         ];
-        setRiderCoords(nextCoords);
+        setRiderCoords(next);
         cameraRef.current?.setCamera({
-          centerCoordinate: nextCoords,
+          centerCoordinate: next,
           zoomLevel: 14,
-          animationDuration: 700,
+          animationDuration: 600,
         });
       } catch {
-        // Keep Lagos default center
+        // Keep default center
       }
     })();
     return () => {
@@ -487,16 +483,16 @@ export default function RiderHomeScreen({
     dotPulse.setValue(1);
   }, [isOnline, dotPulse, pulseAnim]);
 
-  // Build green route (Rider -> Pickup) & red route (Pickup -> Dropoff) when order arrives
+  // Draw Pickup (Emerald) & Dropoff (Crimson) legs on the map when an offer arrives
   useEffect(() => {
     if (!incomingOrder) {
-      setRoutePreview({
+      setRouteOverlay({
         pickupCoords: null,
         dropoffCoords: null,
-        toPickupGeoJSON: null,
-        toDropoffGeoJSON: null,
-        pickupDistanceLabel: "",
-        dropoffDistanceLabel: "",
+        toPickupLine: null,
+        toDropoffLine: null,
+        pickupDistanceText: "",
+        dropoffDistanceText: "",
       });
       cameraRef.current?.setCamera({
         centerCoordinate: riderCoords,
@@ -509,67 +505,65 @@ export default function RiderHomeScreen({
     let cancelled = false;
 
     (async () => {
-      let currentPos = riderCoords;
+      let origin = riderCoords;
       try {
         const pos = await Location.getCurrentPositionAsync({
           accuracy: Location.Accuracy.Balanced,
         });
-        currentPos = [pos.coords.longitude, pos.coords.latitude];
-        if (!cancelled) setRiderCoords(currentPos);
+        origin = [pos.coords.longitude, pos.coords.latitude];
+        if (!cancelled) setRiderCoords(origin);
       } catch {
-        // Use last known riderCoords
+        // Use existing riderCoords
       }
 
       const pCoords =
         incomingOrder.pickupCoords ??
-        (await geocodeAddressLagos(incomingOrder.pickup));
+        (await geocodeLagosPlace(incomingOrder.pickup));
       const dCoords =
         incomingOrder.dropoffCoords ??
-        (await geocodeAddressLagos(incomingOrder.dropoff));
+        (await geocodeLagosPlace(incomingOrder.dropoff));
 
       if (cancelled || !pCoords) return;
 
-      const pickupSeg = await fetchRouteSegment(currentPos, pCoords);
-      const dropoffSeg = dCoords
-        ? await fetchRouteSegment(pCoords, dCoords)
+      const pickupLeg = await buildLegRoute(origin, pCoords);
+      const dropoffLeg = dCoords
+        ? await buildLegRoute(pCoords, dCoords)
         : null;
 
       if (cancelled) return;
 
-      setRoutePreview({
+      setRouteOverlay({
         pickupCoords: pCoords,
         dropoffCoords: dCoords,
-        toPickupGeoJSON: {
+        toPickupLine: {
           type: "Feature",
           properties: {},
-          geometry: pickupSeg.geometry,
+          geometry: pickupLeg.geometry,
         },
-        toDropoffGeoJSON: dropoffSeg
+        toDropoffLine: dropoffLeg
           ? {
               type: "Feature",
               properties: {},
-              geometry: dropoffSeg.geometry,
+              geometry: dropoffLeg.geometry,
             }
           : null,
-        pickupDistanceLabel: `${pickupSeg.distanceKm.toFixed(1)} km (${
-          pickupSeg.durationMins
-        } min)`,
-        dropoffDistanceLabel: dropoffSeg
-          ? `${dropoffSeg.distanceKm.toFixed(1)} km (${
-              dropoffSeg.durationMins
-            } min)`
+        pickupDistanceText: pickupLeg.label,
+        dropoffDistanceText: dropoffLeg
+          ? dropoffLeg.label
           : incomingOrder.distance,
       });
 
-      const points: [number, number][] = [currentPos, pCoords];
-      if (dCoords) points.push(dCoords);
+      const allPts: [number, number][] = [origin, pCoords];
+      if (dCoords) allPts.push(dCoords);
 
-      const lngs = points.map((p) => p[0]);
-      const lats = points.map((p) => p[1]);
-      const ne: [number, number] = [Math.max(...lngs), Math.max(...lats)];
-      const sw: [number, number] = [Math.min(...lngs), Math.min(...lats)];
-
-      cameraRef.current?.fitBounds(ne, sw, [110, 48, 360, 48], 750);
+      const lngs = allPts.map((pt) => pt[0]);
+      const lats = allPts.map((pt) => pt[1]);
+      cameraRef.current?.fitBounds(
+        [Math.max(...lngs), Math.max(...lats)],
+        [Math.min(...lngs), Math.min(...lats)],
+        [95, 44, 340, 44],
+        700
+      );
     })();
 
     return () => {
@@ -621,7 +615,7 @@ export default function RiderHomeScreen({
   useEffect(() => {
     if (!incomingOrder) return;
 
-    setTimeLeft(20);
+    setTimeLeft(15);
     const countdown = setInterval(() => {
       setTimeLeft((prev) => {
         if (prev <= 1) {
@@ -732,7 +726,7 @@ export default function RiderHomeScreen({
 
   return (
     <View className="flex-1 bg-[#06090F]">
-      {/* MAPBOX MAP & ROUTE PREVIEW */}
+      {/* MAPBOX MAP & PICKUP/DROPOFF ROUTES */}
       <View className="absolute inset-0 bg-[#0B101D]">
         {token ? (
           <Mapbox.MapView
@@ -750,17 +744,17 @@ export default function RiderHomeScreen({
               }}
             />
 
-            {/* GREEN ROUTE: RIDER -> PICKUP */}
-            {routePreview.toPickupGeoJSON && (
+            {/* PICKUP ROUTE (EMERALD: RIDER -> PICKUP) */}
+            {routeOverlay.toPickupLine && (
               <Mapbox.ShapeSource
-                id="riderToPickupRoute"
-                shape={routePreview.toPickupGeoJSON}
+                id="pickupLegSource"
+                shape={routeOverlay.toPickupLine}
               >
                 <Mapbox.LineLayer
-                  id="riderToPickupLine"
+                  id="pickupLegLayer"
                   style={{
                     lineColor: "#10B981",
-                    lineWidth: 5,
+                    lineWidth: 4.5,
                     lineCap: "round",
                     lineJoin: "round",
                   }}
@@ -768,18 +762,17 @@ export default function RiderHomeScreen({
               </Mapbox.ShapeSource>
             )}
 
-            {/* ROSE/RED ROUTE: PICKUP -> DROPOFF */}
-            {routePreview.toDropoffGeoJSON && (
+            {/* DROPOFF ROUTE (CRIMSON: PICKUP -> DROPOFF) */}
+            {routeOverlay.toDropoffLine && (
               <Mapbox.ShapeSource
-                id="pickupToDropoffRoute"
-                shape={routePreview.toDropoffGeoJSON}
+                id="dropoffLegSource"
+                shape={routeOverlay.toDropoffLine}
               >
                 <Mapbox.LineLayer
-                  id="pickupToDropoffLine"
+                  id="dropoffLegLayer"
                   style={{
                     lineColor: "#E11D48",
-                    lineWidth: 4,
-                    lineDasharray: [2, 1.5],
+                    lineWidth: 4.5,
                     lineCap: "round",
                     lineJoin: "round",
                   }}
@@ -787,49 +780,43 @@ export default function RiderHomeScreen({
               </Mapbox.ShapeSource>
             )}
 
-            {/* LIVE RIDER PIN */}
-            <Mapbox.PointAnnotation
-              id="riderLiveMarker"
-              coordinate={riderCoords}
-            >
-              <View className="h-8 w-8 items-center justify-center rounded-full border-2 border-white bg-[#10B981] shadow-lg">
-                <Ionicons name="bicycle" size={15} color="#FFFFFF" />
-              </View>
-            </Mapbox.PointAnnotation>
-
-            {/* GREEN PICKUP PIN */}
-            {routePreview.pickupCoords && (
+            {/* PICKUP PIN + DISTANCE CALLOUT */}
+            {routeOverlay.pickupCoords && (
               <Mapbox.PointAnnotation
-                id="incomingPickupMarker"
-                coordinate={routePreview.pickupCoords}
+                id="pickupMapPin"
+                coordinate={routeOverlay.pickupCoords}
               >
                 <View className="items-center">
-                  <View className="mb-1 rounded-full bg-[#10B981] px-2 py-0.5 shadow">
-                    <Text className="text-[9px] font-black text-white">
-                      PICKUP • {routePreview.pickupDistanceLabel}
-                    </Text>
-                  </View>
-                  <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#10B981]">
-                    <Ionicons name="radio-button-on" size={12} color="#FFF" />
+                  {!!routeOverlay.pickupDistanceText && (
+                    <View className="mb-1 rounded-lg border border-emerald-500/40 bg-[#090D16]/95 px-2 py-0.5 shadow">
+                      <Text className="text-[10px] font-black text-emerald-400">
+                        Pickup • {routeOverlay.pickupDistanceText}
+                      </Text>
+                    </View>
+                  )}
+                  <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#10B981] shadow">
+                    <Ionicons name="radio-button-on" size={12} color="#FFFFFF" />
                   </View>
                 </View>
               </Mapbox.PointAnnotation>
             )}
 
-            {/* RED DROPOFF PIN */}
-            {routePreview.dropoffCoords && (
+            {/* DROPOFF PIN + DISTANCE CALLOUT */}
+            {routeOverlay.dropoffCoords && (
               <Mapbox.PointAnnotation
-                id="incomingDropoffMarker"
-                coordinate={routePreview.dropoffCoords}
+                id="dropoffMapPin"
+                coordinate={routeOverlay.dropoffCoords}
               >
                 <View className="items-center">
-                  <View className="mb-1 rounded-full bg-[#E11D48] px-2 py-0.5 shadow">
-                    <Text className="text-[9px] font-black text-white">
-                      DROP-OFF • {routePreview.dropoffDistanceLabel}
-                    </Text>
-                  </View>
-                  <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#E11D48]">
-                    <Ionicons name="location" size={12} color="#FFF" />
+                  {!!routeOverlay.dropoffDistanceText && (
+                    <View className="mb-1 rounded-lg border border-[#E11D48]/40 bg-[#090D16]/95 px-2 py-0.5 shadow">
+                      <Text className="text-[10px] font-black text-[#FB7185]">
+                        Drop-off • {routeOverlay.dropoffDistanceText}
+                      </Text>
+                    </View>
+                  )}
+                  <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#E11D48] shadow">
+                    <Ionicons name="location" size={12} color="#FFFFFF" />
                   </View>
                 </View>
               </Mapbox.PointAnnotation>
@@ -841,7 +828,7 @@ export default function RiderHomeScreen({
           </View>
         )}
 
-        {/* RADAR PULSE OVERLAY ON MAP WHEN SEARCHING */}
+        {/* RADAR PULSE OVERLAY ON MAP */}
         {isOnline && !incomingOrder && (
           <View className="pointer-events-none absolute inset-0 items-center justify-center">
             <Animated.View
@@ -861,6 +848,12 @@ export default function RiderHomeScreen({
               }}
               className="h-48 w-48 rounded-full border-2 border-[#10B981] bg-[#10B981]/10"
             />
+
+            <View className="absolute h-12 w-12 items-center justify-center rounded-full border border-[#10B981] bg-[#10B981]/20 shadow-2xl">
+              <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#E11D48] shadow-lg">
+                <Ionicons name="bicycle" size={12} color="#FFFFFF" />
+              </View>
+            </View>
           </View>
         )}
       </View>
@@ -936,7 +929,7 @@ export default function RiderHomeScreen({
               </Text>
               <Text className="text-[9px] text-slate-400">
                 {isOnline
-                  ? "GPS heartbeat active • Ready for nearby requests"
+                  ? "Radar active • Stay in demand areas"
                   : canGoOnline
                   ? "Go online to start receiving package requests"
                   : `Min float ${currencySymbol}${liveMinFloat.toLocaleString()} needed to go online`}
@@ -1014,7 +1007,7 @@ export default function RiderHomeScreen({
         </View>
       )}
 
-      {/* INCOMING REQUEST MODAL */}
+      {/* INCOMING REQUEST MODAL (YOUR EXACT DARK/CRIMSON/EMERALD DESIGN) */}
       <Modal
         visible={!!incomingOrder}
         animationType="slide"
@@ -1026,9 +1019,9 @@ export default function RiderHomeScreen({
             className="rounded-t-[32px] border-t border-slate-800 bg-[#090D16]/95 p-5 shadow-2xl"
             style={{ paddingBottom: Math.max(insets.bottom + 10, 20) }}
           >
-            <View className="mb-3 h-1.5 w-12 self-center rounded-full bg-slate-700" />
+            <View className="mb-4 h-1.5 w-12 self-center rounded-full bg-slate-700" />
 
-            <View className="mb-3 flex-row items-center justify-between">
+            <View className="mb-4 flex-row items-center justify-between">
               <View className="flex-row items-center gap-2 rounded-full border border-[#E11D48]/30 bg-[#E11D48]/10 px-3 py-1">
                 <Ionicons name="time-outline" size={14} color="#E11D48" />
                 <Text className="text-xs font-black uppercase text-[#E11D48]">
@@ -1041,25 +1034,24 @@ export default function RiderHomeScreen({
               </Text>
             </View>
 
-            <View className="mb-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+            <View className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
               <View
                 className="h-full rounded-full bg-[#E11D48]"
-                style={{ width: `${(timeLeft / 20) * 100}%` }}
+                style={{ width: `${(timeLeft / 15) * 100}%` }}
               />
             </View>
 
-            <Text className="mb-0.5 text-base font-extrabold text-white">
+            <Text className="mb-1 text-base font-extrabold text-white">
               {incomingOrder?.packageType}
             </Text>
-            <Text className="mb-3 text-xs text-slate-400">
-              Customer: {incomingOrder?.customerName} • Trip{" "}
-              {routePreview.dropoffDistanceLabel || incomingOrder?.distance}
+            <Text className="mb-4 text-xs text-slate-400">
+              Customer: {incomingOrder?.customerName} •{" "}
+              {routeOverlay.dropoffDistanceText || incomingOrder?.distance}
             </Text>
 
-            <View className="mb-4 rounded-2xl border border-slate-800 bg-[#111B2A] p-3.5">
-              {/* PICKUP ROW WITH GREEN DISTANCE BADGE */}
+            <View className="mb-5 rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
               <View className="mb-3 flex-row items-center">
-                <View className="mr-3 h-3 w-3 rounded-full bg-[#10B981]" />
+                <View className="mr-3 h-3 w-3 rounded-full bg-emerald-500" />
                 <View className="flex-1 pr-2">
                   <Text className="text-[10px] font-bold uppercase text-emerald-400">
                     Pickup
@@ -1071,16 +1063,13 @@ export default function RiderHomeScreen({
                     {incomingOrder?.pickup}
                   </Text>
                 </View>
-                {!!routePreview.pickupDistanceLabel && (
-                  <View className="rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2 py-1">
-                    <Text className="text-[10px] font-black text-emerald-400">
-                      {routePreview.pickupDistanceLabel}
-                    </Text>
-                  </View>
+                {!!routeOverlay.pickupDistanceText && (
+                  <Text className="text-[10px] font-extrabold text-emerald-400">
+                    {routeOverlay.pickupDistanceText}
+                  </Text>
                 )}
               </View>
 
-              {/* DROPOFF ROW WITH RED DISTANCE BADGE */}
               <View className="flex-row items-center">
                 <View className="mr-3 h-3 w-3 rounded-full bg-[#E11D48]" />
                 <View className="flex-1 pr-2">
@@ -1094,12 +1083,10 @@ export default function RiderHomeScreen({
                     {incomingOrder?.dropoff}
                   </Text>
                 </View>
-                {!!routePreview.dropoffDistanceLabel && (
-                  <View className="rounded-lg border border-[#E11D48]/30 bg-[#E11D48]/15 px-2 py-1">
-                    <Text className="text-[10px] font-black text-[#E11D48]">
-                      {routePreview.dropoffDistanceLabel}
-                    </Text>
-                  </View>
+                {!!routeOverlay.dropoffDistanceText && (
+                  <Text className="text-[10px] font-extrabold text-[#FB7185]">
+                    {routeOverlay.dropoffDistanceText}
+                  </Text>
                 )}
               </View>
             </View>

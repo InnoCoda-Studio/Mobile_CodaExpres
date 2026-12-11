@@ -17,8 +17,9 @@ import DeliveryReviewScreen from "./DeliveryReviewScreen";
 import apiClient, { bookDeliveryOrder } from "../api/client";
 
 const MAPBOX_TOKEN = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
-const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL || "").replace(/\/api\/?$/, "");
+const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL || apiClient.defaults.baseURL || "").replace(/\/api\/?$/, "");
 const RECENT_DROPOFF_KEY = "@codaexpress_recent_dropoff";
+const PROFILE_CACHE_KEYS = ["coda_cached_user_profile", "@codaexpress_user_profile"];
 const DEFAULT_AVATAR = require('../../assets/MinimalPinkDefaultAvatarIcon.png');
 
 if (!MAPBOX_TOKEN) {
@@ -38,22 +39,34 @@ type LiveRider = {
 
 const extractAvatarUrl = (data: any): string | null => {
   if (!data || typeof data !== "object") return null;
+  const userObj = data.user && typeof data.user === "object" ? { ...data, ...data.user } : data;
+  const cp = userObj.customer_profile || {};
+  const rp = userObj.rider_profile || {};
+
   const raw =
-    data.profile_picture ||
-    data.avatar ||
-    data.photo ||
-    data.image ||
-    data.profile?.profile_picture ||
-    data.profile?.avatar ||
-    data.profile?.photo ||
-    data.profile?.image ||
+    cp.profile_picture ||
+    cp.avatar ||
+    userObj.profile_picture ||
+    userObj.avatar ||
+    userObj.photo ||
+    userObj.image ||
+    rp.profile_picture ||
+    rp.passport_photo ||
+    userObj.profile?.profile_picture ||
+    userObj.profile?.avatar ||
+    userObj.profile?.photo ||
+    userObj.profile?.image ||
     null;
 
   if (!raw || typeof raw !== "string") return null;
-  if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("file://")) {
-    return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://") || trimmed.startsWith("file://") || trimmed.startsWith("content://")) {
+    return trimmed;
   }
-  return API_BASE_URL ? `${API_BASE_URL}${raw.startsWith("/") ? "" : "/"}${raw}` : raw;
+  const cleanPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return API_BASE_URL ? `${API_BASE_URL}${cleanPath}` : cleanPath;
 };
 
 const getRiderVehicleImage = (vehicleType?: string): ImageSourcePropType => {
@@ -82,6 +95,7 @@ const PackageDelivery = () => {
 
   const [userCoords, setUserCoords] = useState<[number, number] | null>(null);
   const [userAvatarUrl, setUserAvatarUrl] = useState<string | null>(null);
+  const [customerLabel, setCustomerLabel] = useState<string>("You");
   const [liveRiders, setLiveRiders] = useState<LiveRider[]>([]);
   const [statusText, setStatusText] = useState("Looking for GPS...");
   const [isDark, setIsDark] = useState(true);
@@ -90,28 +104,72 @@ const PackageDelivery = () => {
   const nearbyDisabledRef = useRef(false);
   const [showReview, setShowReview] = useState(false);
   const [selectedVehicle, setSelectedVehicle] = useState<RideOption | null>(null);
+  const [avatarVersion, setAvatarVersion] = useState<number>(Date.now());
 
-  // 1. Load real customer profile photo from /api/auth/users/me/ + local storage
+  const [pinAvatarReady, setPinAvatarReady] = useState(false);
+
+  useEffect(() => {
+    setPinAvatarReady(false);
+  }, [userAvatarUrl]);
+
+
+  const appendCacheBust = useCallback((url: string | null, version: number): string | null => {
+    if (!url) return null;
+    if (url.startsWith("file://") || url.startsWith("content://")) {
+      return url;
+    }
+    if (url.startsWith("http://") || url.startsWith("https://")) {
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}v=${version}`;
+    }
+    return url;
+  }, []);
+
+    const applyProfilePayload = useCallback(
+    (payload: any, nextVersion = Date.now()) => {
+      if (!payload || typeof payload !== "object") return;
+      const userObj =
+        payload.user && typeof payload.user === "object"
+          ? { ...payload, ...payload.user }
+          : payload;
+      const cp = userObj.customer_profile || {};
+      const firstName = (userObj.first_name || cp.first_name || "").trim();
+      if (firstName) {
+        setCustomerLabel(firstName);
+      }
+      const rawPhoto = extractAvatarUrl(payload);
+      if (rawPhoto) {
+        setAvatarVersion(nextVersion);
+        setUserAvatarUrl(appendCacheBust(rawPhoto, nextVersion));
+      }
+    },
+    [appendCacheBust]
+  );
+
+  // 1. Load real customer profile photo from cache + /api/auth/users/me/
   const loadCustomerAvatar = useCallback(async () => {
     try {
-      const storedProfile = await AsyncStorage.getItem("@codaexpress_user_profile");
-      if (storedProfile) {
-        const parsed = JSON.parse(storedProfile);
-        const cachedPhoto = extractAvatarUrl(parsed);
-        if (cachedPhoto) setUserAvatarUrl(cachedPhoto);
+      for (const key of PROFILE_CACHE_KEYS) {
+        const storedProfile = await AsyncStorage.getItem(key);
+        if (storedProfile) {
+          applyProfilePayload(JSON.parse(storedProfile));
+          break;
+        }
       }
 
-      const res = await apiClient.get("auth/users/me/");
+      const res = await apiClient.get("auth/users/me/", { timeout: 10000 });
       const remoteData = res?.data;
       if (remoteData) {
-        const remotePhoto = extractAvatarUrl(remoteData);
-        if (remotePhoto) setUserAvatarUrl(remotePhoto);
-        await AsyncStorage.setItem("@codaexpress_user_profile", JSON.stringify(remoteData));
+        applyProfilePayload(remoteData);
+        const serialized = JSON.stringify(remoteData);
+        await Promise.all(
+          PROFILE_CACHE_KEYS.map((key) => AsyncStorage.setItem(key, serialized))
+        );
       }
     } catch (err) {
       console.log("Profile avatar load error:", err);
     }
-  }, []);
+  }, [applyProfilePayload]);
 
   useFocusEffect(
     useCallback(() => {
@@ -361,17 +419,24 @@ const PackageDelivery = () => {
 
               const createdOrder = await bookDeliveryOrder({
                 pickup_address: selectedRoute.pickup.address || selectedRoute.pickup.name,
+                pickup_latitude: selectedRoute.pickup.coordinates[1],
+                pickup_longitude: selectedRoute.pickup.coordinates[0],
                 pickup_contact_name: details?.pickupContactName || "Sender",
                 pickup_contact_phone: details?.pickupContactPhone || "",
                 dropoff_address: selectedRoute.dropoff.address || selectedRoute.dropoff.name,
+                dropoff_latitude: selectedRoute.dropoff.coordinates[1],
+                dropoff_longitude: selectedRoute.dropoff.coordinates[0],
                 dropoff_contact_name: details?.dropoffContactName || "Recipient",
                 dropoff_contact_phone: details?.dropoffContactPhone || "",
                 package_type: details?.packageType || "Standard Parcel",
                 descriptions: details?.descriptions || "",
                 required_vehicle: resolvedTier,
                 distance: exactDistanceStr,
+                distance_km: details?.distanceKm ?? undefined,
+                duration_min: details?.durationMin ?? undefined,
                 estimated_earnings: exactFare,
               });
+
 
               setShowReview(false);
               navigation.navigate("FindingRider", {
@@ -425,25 +490,33 @@ const PackageDelivery = () => {
           )}
 
           {/* REAL CUSTOMER AVATAR PIN */}
+          
+
           {userCoords && (
             <Mapbox.MarkerView
-              key={`user-avatar-${userAvatarUrl || "default"}`}
+              key={`user-marker-${userAvatarUrl || "default"}-${pinAvatarReady ? "1" : "0"}`}
               id="userAvatarMarker"
               coordinate={userCoords}
+              anchor={{ x: 0.5, y: 1.0 }}
             >
               <Animated.View style={[styles.pinWrapper, { transform: [{ scale: bounceAnim }] }]}>
                 <View style={styles.avatarContainer}>
-                  <Image 
-                    source={userAvatarUrl ? { uri: userAvatarUrl } : DEFAULT_AVATAR} 
-                    style={styles.avatarImage} 
+                  <Image
+                    source={userAvatarUrl ? { uri: userAvatarUrl } : DEFAULT_AVATAR}
+                    style={styles.avatarImage}
                     resizeMode="cover"
-                    onError={() => setUserAvatarUrl(null)}
+                    onLoad={() => setPinAvatarReady(true)}
+                    onError={() => console.log("Map pin avatar load failed:", userAvatarUrl)}
                   />
+                </View>
+                <View style={styles.pinBadge}>
+                  <Text style={styles.pinBadgeText}>{customerLabel}</Text>
                 </View>
                 <View style={styles.pinStem} />
               </Animated.View>
             </Mapbox.MarkerView>
           )}
+
 
           {/* REAL LIVE ONLINE RIDERS MOVING ON THE MAP */}
           {liveRiders.map((rider) => (
@@ -465,6 +538,7 @@ const PackageDelivery = () => {
             </Mapbox.MarkerView>
           ))}
 
+
           {selectedRoute?.dropoff?.coordinates && (
             <Mapbox.MarkerView id="selectedDropoffMarker" coordinate={selectedRoute.dropoff.coordinates}>
               <View style={styles.vehicleContainer}>
@@ -478,13 +552,30 @@ const PackageDelivery = () => {
           )}
         </Mapbox.MapView>
 
-        {/* TOP FLOATING BAR */}
+        {/* TOP FLOATING BAR WITH CUSTOMER AVATAR + STATUS + THEME TOGGLE */}
         <View style={[styles.topBar, { top: insets.top + 10 }]} pointerEvents="box-none">
-          <View style={styles.statusBox}>
-            <Text style={{ color: '#fff', fontWeight: 'bold' }}>
-              {statusText}{liveRiders.length > 0 ? ` • ${liveRiders.length} online` : ""}
-            </Text>
-          </View>
+          <TouchableOpacity
+            style={styles.customerPill}
+            onPress={() => navigation.navigate("Profile" as never)}
+            activeOpacity={0.85}
+          >
+            <Image
+              source={userAvatarUrl ? { uri: userAvatarUrl } : DEFAULT_AVATAR}
+              style={styles.headerAvatar}
+              resizeMode="cover"
+              onError={() => console.log("Header avatar load failed:", userAvatarUrl)}
+            />
+
+            <View>
+              <Text style={styles.customerNameText} numberOfLines={1}>
+                {customerLabel}
+              </Text>
+              <Text style={styles.statusText} numberOfLines={1}>
+                {statusText}{liveRiders.length > 0 ? ` • ${liveRiders.length} online` : ""}
+              </Text>
+            </View>
+          </TouchableOpacity>
+
           <TouchableOpacity 
             style={styles.toggleButton} 
             onPress={() => setIsDark(!isDark)}
@@ -527,13 +618,35 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     zIndex: 10,
   },
-  statusBox: {
-    backgroundColor: 'rgba(9, 13, 22, 0.9)',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 20,
+  customerPill: {
+    flex: 1,
+    marginRight: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(9, 13, 22, 0.92)',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 24,
     borderWidth: 1,
     borderColor: '#334155',
+  },
+  headerAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1.5,
+    borderColor: '#E11D48',
+    marginRight: 10,
+  },
+  customerNameText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  statusText: {
+    color: '#94A3B8',
+    fontSize: 10,
+    fontWeight: '600',
   },
   toggleButton: {
     backgroundColor: '#E11D48',
@@ -569,6 +682,20 @@ const styles = StyleSheet.create({
   avatarImage: {
     width: 54,
     height: 54,
+  },
+  pinBadge: {
+    marginTop: 3,
+    backgroundColor: '#090D16',
+    borderWidth: 1,
+    borderColor: '#E11D48',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
+  },
+  pinBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
   },
   vehicleContainer: {
     width: 46,

@@ -11,6 +11,8 @@ import {
   Keyboard,
   Platform,
   ActivityIndicator,
+  Animated,
+  PanResponder,
 } from "react-native";
 import Mapbox from "@rnmapbox/maps";
 import { Ionicons } from "@expo/vector-icons";
@@ -52,11 +54,31 @@ const CANCEL_REASONS = [
   "Personal / bike issue",
 ];
 
+const QUICK_CHAT_REPLIES = [
+  "I'm outside / at the gate",
+  "Arrived at pickup",
+  "On my way to drop-off",
+  "Please share your 4-digit PIN",
+];
+
 const CANCEL_ENDPOINTS = (id: number) => [
   `orders/${id}/cancel/`,
   `orders/rider/${id}/cancel/`,
   `rider/orders/${id}/cancel/`,
 ];
+
+function parseNumeric(val: unknown, fallback = 0): number {
+  if (typeof val === "number") return Number.isFinite(val) ? val : fallback;
+  if (typeof val === "string") {
+    const cleaned = parseFloat(val.replace(/[^\d.-]/g, ""));
+    return Number.isNaN(cleaned) ? fallback : cleaned;
+  }
+  return fallback;
+}
+
+function formatNaira(amount: number): string {
+  return `₦${Math.round(amount).toLocaleString("en-NG")}`;
+}
 
 function parseReadState(rawMsg: any): { isRead: boolean; readAt: string | null } {
   const readAtRaw =
@@ -93,6 +115,140 @@ function parseReadState(rawMsg: any): { isRead: boolean; readAt: string | null }
   };
 }
 
+/**
+ * Drag-to-right slider button matching CodaExpress dark/crimson/emerald theme
+ */
+function SwipeToConfirmSlider({
+  label,
+  subLabel = "Slide right to confirm",
+  accentColor = "#E11D48",
+  textColor = "#FFFFFF",
+  disabled = false,
+  isLoading = false,
+  onConfirm,
+}: {
+  label: string;
+  subLabel?: string;
+  accentColor?: string;
+  textColor?: string;
+  disabled?: boolean;
+  isLoading?: boolean;
+  onConfirm: () => void;
+}) {
+  const THUMB_SIZE = 50;
+  const PADDING = 4;
+  const [trackWidth, setTrackWidth] = useState(0);
+  const translateX = useRef(new Animated.Value(0)).current;
+  const maxSlideRef = useRef(0);
+  const onConfirmRef = useRef(onConfirm);
+  const disabledRef = useRef(disabled || isLoading);
+
+  useEffect(() => {
+    onConfirmRef.current = onConfirm;
+  }, [onConfirm]);
+
+  useEffect(() => {
+    disabledRef.current = disabled || isLoading;
+    if (disabled || isLoading) {
+      Animated.spring(translateX, {
+        toValue: 0,
+        useNativeDriver: false,
+      }).start();
+    }
+  }, [disabled, isLoading, translateX]);
+
+  useEffect(() => {
+    maxSlideRef.current = Math.max(0, trackWidth - THUMB_SIZE - PADDING * 2);
+  }, [trackWidth]);
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => !disabledRef.current,
+      onMoveShouldSetPanResponder: (_, gesture) =>
+        !disabledRef.current && Math.abs(gesture.dx) > 4,
+      onPanResponderMove: (_, gesture) => {
+        if (disabledRef.current) return;
+        const max = maxSlideRef.current;
+        const clamped = Math.max(0, Math.min(gesture.dx, max));
+        translateX.setValue(clamped);
+      },
+      onPanResponderRelease: (_, gesture) => {
+        if (disabledRef.current) return;
+        const max = maxSlideRef.current;
+        if (max > 0 && gesture.dx >= max * 0.78) {
+          Animated.timing(translateX, {
+            toValue: max,
+            duration: 140,
+            useNativeDriver: false,
+          }).start(() => {
+            onConfirmRef.current();
+            setTimeout(() => {
+              Animated.spring(translateX, {
+                toValue: 0,
+                useNativeDriver: false,
+              }).start();
+            }, 350);
+          });
+        } else {
+          Animated.spring(translateX, {
+            toValue: 0,
+            bounciness: 6,
+            useNativeDriver: false,
+          }).start();
+        }
+      },
+    })
+  ).current;
+
+  const fillWidth = Animated.add(translateX, THUMB_SIZE + PADDING);
+
+  return (
+    <View
+      onLayout={(e) => setTrackWidth(e.nativeEvent.layout.width)}
+      className="relative mb-3 h-[58px] justify-center overflow-hidden rounded-2xl border border-slate-800 bg-[#111B2A]"
+    >
+      {/* Dynamic progress fill behind thumb */}
+      <Animated.View
+        style={{
+          width: fillWidth,
+          backgroundColor: accentColor,
+          opacity: 0.22,
+        }}
+        className="absolute bottom-0 left-0 top-0 rounded-2xl"
+      />
+
+      {/* Center prompt */}
+      <View className="items-center px-14" pointerEvents="none">
+        <Text className="text-xs font-black uppercase tracking-wider text-white">
+          {isLoading ? "Updating..." : label}
+        </Text>
+        <Text className="mt-0.5 text-[10px] font-semibold text-slate-400">
+          {subLabel} →→
+        </Text>
+      </View>
+
+      {/* Draggable thumb */}
+      <Animated.View
+        {...panResponder.panHandlers}
+        style={{
+          transform: [{ translateX }],
+          left: PADDING,
+          width: THUMB_SIZE,
+          height: THUMB_SIZE,
+          backgroundColor: accentColor,
+        }}
+        className="absolute items-center justify-center rounded-xl shadow-lg"
+      >
+        {isLoading ? (
+          <ActivityIndicator size="small" color={textColor} />
+        ) : (
+          <Ionicons name="chevron-forward" size={22} color={textColor} />
+        )}
+      </Animated.View>
+    </View>
+  );
+}
+
 export default function ActiveOrderTrackerScreen({
   order = {
     id: "CDX-94821",
@@ -112,6 +268,7 @@ export default function ActiveOrderTrackerScreen({
   const [deliveryStage, setDeliveryStage] = useState<
     "to_pickup" | "to_dropoff" | "completed"
   >("to_pickup");
+  const [showFareBreakdown, setShowFareBreakdown] = useState(false);
   const [pinModalVisible, setPinModalVisible] = useState(false);
   const [chatModalVisible, setChatModalVisible] = useState(false);
   const [enteredPin, setEnteredPin] = useState("");
@@ -147,6 +304,24 @@ export default function ActiveOrderTrackerScreen({
   })();
 
   const hasRealBackendOrder = resolvedOrderId !== null;
+
+  // Transparent fare breakdown calculation from Django Order fields
+  const raw = order.raw || {};
+  const grossFare = parseNumeric(
+    raw.final_earnings ??
+      raw.dynamic_earnings ??
+      raw.base_earnings ??
+      order.estimatedEarnings,
+    2600
+  );
+  const baseFare = parseNumeric(raw.base_earnings, grossFare);
+  const waitingFee = parseNumeric(raw.waiting_fee ?? raw.demurrage_fee, 0);
+  const surgeBonus = Math.max(0, grossFare - baseFare - waitingFee);
+  const commissionRate = parseNumeric(raw.commission_rate, 0.12); // Default 12% platform fee
+  const platformFee = Math.round(grossFare * commissionRate);
+  const netRiderPayout = Math.max(0, grossFare - platformFee);
+  const distKm = Math.max(0.1, parseNumeric(raw.distance_km ?? order.distance, 4.2));
+  const ratePerKm = Math.round(netRiderPayout / distKm);
 
   useEffect(() => {
     const showEvent =
@@ -274,10 +449,14 @@ export default function ActiveOrderTrackerScreen({
     resolvedOrderId,
   ]);
 
+  // Dynamic background + foreground chat polling so unread badges update live
   useEffect(() => {
-    if (!chatModalVisible || !hasRealBackendOrder) return;
-    fetchMessages().then(() => markMessagesAsRead());
-    const timer = setInterval(fetchMessages, 3500);
+    if (!hasRealBackendOrder) return;
+    fetchMessages().then(() => {
+      if (chatModalVisible) markMessagesAsRead();
+    });
+    const intervalMs = chatModalVisible ? 3000 : 7000;
+    const timer = setInterval(fetchMessages, intervalMs);
     return () => clearInterval(timer);
   }, [chatModalVisible, fetchMessages, hasRealBackendOrder, markMessagesAsRead]);
 
@@ -325,8 +504,8 @@ export default function ActiveOrderTrackerScreen({
   };
 
   // 3. SEND CHAT MESSAGE (Synced to Django OrderMessage)
-  const handleSendMessage = async () => {
-    const trimmed = inputText.trim();
+  const handleSendMessage = async (overrideText?: string) => {
+    const trimmed = (overrideText ?? inputText).trim();
     if (!trimmed || sendingMsg) return;
 
     const tempId = `temp-${Date.now()}`;
@@ -344,7 +523,7 @@ export default function ActiveOrderTrackerScreen({
     };
 
     setMessages((prev) => [...prev, optimisticMsg]);
-    setInputText("");
+    if (!overrideText) setInputText("");
     setTimeout(() => {
       chatScrollRef.current?.scrollToEnd({ animated: true });
     }, 80);
@@ -382,11 +561,23 @@ export default function ActiveOrderTrackerScreen({
     setIsSubmitting(true);
     try {
       if (hasRealBackendOrder && resolvedOrderId) {
-        await axiosInstance.post(
-          `orders/${resolvedOrderId}/pickup/`,
-          {},
-          { timeout: 10000 }
-        );
+        try {
+          await axiosInstance.post(
+            `orders/${resolvedOrderId}/pickup/`,
+            {},
+            { timeout: 10000 }
+          );
+        } catch (err: any) {
+          if (err?.response?.status === 404 || err?.response?.status === 405) {
+            await axiosInstance.patch(
+              `orders/${resolvedOrderId}/status/`,
+              { status: "IN_TRANSIT" },
+              { timeout: 10000 }
+            );
+          } else {
+            throw err;
+          }
+        }
       }
       setDeliveryStage("to_dropoff");
     } catch (err: any) {
@@ -413,23 +604,16 @@ export default function ActiveOrderTrackerScreen({
 
         for (const path of CANCEL_ENDPOINTS(resolvedOrderId)) {
           try {
-            const res = await axiosInstance.post(
+            await axiosInstance.post(
               path,
               { reason, cancel_reason: reason },
               { timeout: 10000 }
             );
-            console.log("Cancel order success:", path, res.status, res.data);
             succeeded = true;
             break;
           } catch (err: any) {
             lastError = err;
             const status = err?.response?.status;
-            console.log(
-              "Cancel attempt failed:",
-              path,
-              status,
-              err?.response?.data || err?.message
-            );
             if (status === 404 || status === 405) {
               continue;
             }
@@ -479,11 +663,23 @@ export default function ActiveOrderTrackerScreen({
 
     try {
       if (hasRealBackendOrder && resolvedOrderId) {
-        await axiosInstance.post(
-          `orders/${resolvedOrderId}/complete/`,
-          { dropoff_pin: enteredPin },
-          { timeout: 10000 }
-        );
+        try {
+          await axiosInstance.post(
+            `orders/${resolvedOrderId}/complete/`,
+            { dropoff_pin: enteredPin },
+            { timeout: 10000 }
+          );
+        } catch (err: any) {
+          if (err?.response?.status === 404 || err?.response?.status === 405) {
+            await axiosInstance.patch(
+              `orders/${resolvedOrderId}/status/`,
+              { status: "COMPLETED", dropoff_pin: enteredPin },
+              { timeout: 10000 }
+            );
+          } else {
+            throw err;
+          }
+        }
       }
 
       Keyboard.dismiss();
@@ -492,7 +688,7 @@ export default function ActiveOrderTrackerScreen({
 
       Alert.alert(
         "Delivery Completed!",
-        `You've successfully earned ${order.estimatedEarnings} for this dispatch run.`,
+        `Net payout of ${formatNaira(netRiderPayout)} credited for this run.`,
         [{ text: "Back to Dashboard", onPress: onBack }]
       );
     } catch (err: any) {
@@ -591,7 +787,7 @@ export default function ActiveOrderTrackerScreen({
 
       {/* BOTTOM ACTIVE ORDER SHEET */}
       <ScrollView
-        className="absolute bottom-0 left-0 right-0 z-20 max-h-[65%] rounded-t-[32px] border-t border-slate-800 bg-[#090D16] px-5 pt-4"
+        className="absolute bottom-0 left-0 right-0 z-20 max-h-[68%] rounded-t-[32px] border-t border-slate-800 bg-[#090D16] px-5 pt-4"
         contentContainerStyle={{
           paddingBottom: Math.max(insets.bottom + 20, 30),
         }}
@@ -599,27 +795,102 @@ export default function ActiveOrderTrackerScreen({
       >
         <View className="mb-4 h-1.5 w-12 self-center rounded-full bg-slate-700" />
 
-        {/* EARNINGS & STATUS */}
-        <View className="mb-4 flex-row items-center justify-between rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
-          <View>
-            <Text className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              Total Payout
-            </Text>
-            <Text className="mt-0.5 text-xl font-black text-emerald-400">
-              {order.estimatedEarnings}
-            </Text>
-          </View>
-          <View className="items-end">
-            <Text className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              Package
-            </Text>
-            <Text
-              className="mt-0.5 text-xs font-bold text-white"
-              numberOfLines={1}
-            >
-              {order.packageType}
-            </Text>
-          </View>
+        {/* TRANSPARENT EARNINGS & FARE BREAKDOWN CARD */}
+        <View className="mb-4 rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
+          <TouchableOpacity
+            onPress={() => setShowFareBreakdown((prev) => !prev)}
+            className="flex-row items-center justify-between"
+            activeOpacity={0.8}
+          >
+            <View>
+              <View className="flex-row items-center gap-1.5">
+                <Text className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Net Rider Payout
+                </Text>
+                <View className="rounded bg-emerald-500/15 px-1.5 py-0.5">
+                  <Text className="text-[9px] font-black text-emerald-400">
+                    ₦{ratePerKm}/km
+                  </Text>
+                </View>
+              </View>
+              <Text className="mt-0.5 text-xl font-black text-emerald-400">
+                {formatNaira(netRiderPayout)}
+              </Text>
+            </View>
+
+            <View className="items-end">
+              <Text className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Package
+              </Text>
+              <Text
+                className="mt-0.5 text-xs font-bold text-white"
+                numberOfLines={1}
+              >
+                {order.packageType}
+              </Text>
+              <View className="mt-1 flex-row items-center gap-1">
+                <Text className="text-[10px] font-bold text-sky-400">
+                  {showFareBreakdown ? "Hide breakdown" : "Fare breakdown"}
+                </Text>
+                <Ionicons
+                  name={showFareBreakdown ? "chevron-up" : "chevron-down"}
+                  size={12}
+                  color="#38BDF8"
+                />
+              </View>
+            </View>
+          </TouchableOpacity>
+
+          {showFareBreakdown && (
+            <View className="mt-3 border-t border-slate-800 pt-3 gap-1.5">
+              <View className="flex-row justify-between">
+                <Text className="text-xs text-slate-400">Customer Fare</Text>
+                <Text className="text-xs font-bold text-white">
+                  {formatNaira(baseFare)}
+                </Text>
+              </View>
+
+              {surgeBonus > 0 && (
+                <View className="flex-row justify-between">
+                  <Text className="text-xs text-slate-400">
+                    Surge / Traffic Adjustment
+                  </Text>
+                  <Text className="text-xs font-bold text-emerald-400">
+                    +{formatNaira(surgeBonus)}
+                  </Text>
+                </View>
+              )}
+
+              {waitingFee > 0 && (
+                <View className="flex-row justify-between">
+                  <Text className="text-xs text-slate-400">
+                    Waiting / Demurrage Fee
+                  </Text>
+                  <Text className="text-xs font-bold text-emerald-400">
+                    +{formatNaira(waitingFee)}
+                  </Text>
+                </View>
+              )}
+
+              <View className="flex-row justify-between">
+                <Text className="text-xs text-slate-400">
+                  Platform Service Fee ({Math.round(commissionRate * 100)}%)
+                </Text>
+                <Text className="text-xs font-bold text-rose-400">
+                  -{formatNaira(platformFee)}
+                </Text>
+              </View>
+
+              <View className="mt-1 flex-row justify-between border-t border-slate-800/80 pt-1.5">
+                <Text className="text-xs font-extrabold text-white">
+                  Your Take-Home
+                </Text>
+                <Text className="text-xs font-black text-emerald-400">
+                  {formatNaira(netRiderPayout)}
+                </Text>
+              </View>
+            </View>
+          )}
         </View>
 
         {/* CUSTOMER CONTACT & ACTIONS */}
@@ -714,29 +985,25 @@ export default function ActiveOrderTrackerScreen({
           </TouchableOpacity>
         </View>
 
-        {/* PRIMARY STAGE ACTION */}
+        {/* DRAG-TO-RIGHT PRIMARY STAGE ACTION */}
         {deliveryStage === "to_pickup" ? (
-          <TouchableOpacity
-            onPress={handleConfirmPickup}
-            disabled={isSubmitting}
-            className="mb-3 items-center rounded-2xl bg-[#E11D48] py-4 shadow-lg"
-            activeOpacity={0.85}
-          >
-            <Text className="text-sm font-black text-white">
-              {isSubmitting ? "Updating..." : "Confirm Package Picked Up"}
-            </Text>
-          </TouchableOpacity>
+          <SwipeToConfirmSlider
+            label="Confirm Package Picked Up"
+            subLabel="Slide right at pickup"
+            accentColor="#E11D48"
+            textColor="#FFFFFF"
+            isLoading={isSubmitting}
+            onConfirm={handleConfirmPickup}
+          />
         ) : (
-          <TouchableOpacity
-            onPress={() => setPinModalVisible(true)}
-            disabled={isSubmitting}
-            className="mb-3 items-center rounded-2xl bg-emerald-500 py-4 shadow-lg"
-            activeOpacity={0.85}
-          >
-            <Text className="text-sm font-black text-slate-950">
-              Verify PIN & Complete Delivery
-            </Text>
-          </TouchableOpacity>
+          <SwipeToConfirmSlider
+            label="Verify PIN & Complete"
+            subLabel="Slide right at drop-off"
+            accentColor="#10B981"
+            textColor="#06090F"
+            isLoading={isSubmitting}
+            onConfirm={() => setPinModalVisible(true)}
+          />
         )}
       </ScrollView>
 
@@ -892,7 +1159,7 @@ export default function ActiveOrderTrackerScreen({
         </View>
       </Modal>
 
-      {/* IN-APP CHAT MODAL WITH DYNAMIC READ RECEIPTS & KEYBOARD LIFT */}
+      {/* IN-APP CHAT MODAL WITH DYNAMIC READ RECEIPTS, QUICK REPLIES & KEYBOARD LIFT */}
       <Modal
         visible={chatModalVisible}
         animationType="slide"
@@ -912,7 +1179,7 @@ export default function ActiveOrderTrackerScreen({
           <View
             className="flex-col rounded-t-[32px] border-t border-slate-800 bg-[#090D16] p-5 shadow-2xl"
             style={{
-              height: keyboardHeight > 0 ? "50%" : "72%",
+              height: keyboardHeight > 0 ? "55%" : "74%",
               paddingBottom:
                 keyboardHeight > 0 ? 16 : Math.max(insets.bottom + 12, 20),
             }}
@@ -929,7 +1196,7 @@ export default function ActiveOrderTrackerScreen({
                     {receiverName}
                   </Text>
                   <Text className="text-[10px] text-emerald-400">
-                    Active Receiver • Live Read Status
+                    Active Receiver • Live Sync
                   </Text>
                 </View>
               </View>
@@ -958,7 +1225,8 @@ export default function ActiveOrderTrackerScreen({
               {messages.length === 0 ? (
                 <View className="items-center py-10">
                   <Text className="text-xs text-slate-500">
-                    No messages yet. Send a quick update to {receiverName}.
+                    No messages yet. Tap a quick update below or type to{" "}
+                    {receiverName}.
                   </Text>
                 </View>
               ) : (
@@ -967,56 +1235,41 @@ export default function ActiveOrderTrackerScreen({
                   const readText = isRiderMsg
                     ? msg.isRead
                       ? `Read by ${receiverName}`
-                      : `Sent • Unread by ${receiverName}`
+                      : `Sent • Unread`
                     : msg.isRead
-                    ? "Read by Rider"
-                    : "Delivered • Unread by Rider";
+                    ? "Read"
+                    : "New";
 
                   return (
                     <View
                       key={msg.id}
-                      className={`mb-3 max-w-[82%] rounded-2xl p-3.5 ${
-                        isRiderMsg
-                          ? "self-end rounded-br-none bg-[#E11D48]"
-                          : "self-start rounded-bl-none border border-slate-800 bg-[#111B2A]"
+                      className={`mb-3 max-w-[82%] ${
+                        isRiderMsg ? "self-end items-end" : "self-start items-start"
                       }`}
                     >
-                      <Text className="text-xs text-white">{msg.text}</Text>
-
-                      <View className="mt-1.5 flex-row items-center justify-end gap-1.5">
+                      <View
+                        className={`rounded-2xl px-3.5 py-2.5 ${
+                          isRiderMsg
+                            ? "rounded-br-sm bg-[#E11D48]"
+                            : "rounded-bl-sm border border-slate-800 bg-[#111B2A]"
+                        }`}
+                      >
+                        <Text className="text-xs font-semibold leading-5 text-white">
+                          {msg.text}
+                        </Text>
+                      </View>
+                      <View className="mt-1 flex-row items-center gap-1.5 px-1">
+                        <Text className="text-[9px] text-slate-500">
+                          {msg.time}
+                        </Text>
+                        <Text className="text-[9px] text-slate-600">•</Text>
                         <Text
-                          className={`text-[9px] font-semibold ${
-                            isRiderMsg
-                              ? msg.isRead
-                                ? "text-emerald-200"
-                                : "text-rose-200/80"
-                              : msg.isRead
-                              ? "text-sky-400"
-                              : "text-slate-400"
+                          className={`text-[9px] font-bold ${
+                            msg.isRead ? "text-emerald-400" : "text-slate-400"
                           }`}
                         >
                           {readText}
                         </Text>
-                        <Text
-                          className={`text-[9px] ${
-                            isRiderMsg ? "text-rose-200/70" : "text-slate-500"
-                          }`}
-                        >
-                          • {msg.time}
-                        </Text>
-                        <Ionicons
-                          name={msg.isRead ? "checkmark-done" : "checkmark"}
-                          size={12}
-                          color={
-                            msg.isRead
-                              ? isRiderMsg
-                                ? "#6EE7B7"
-                                : "#38BDF8"
-                              : isRiderMsg
-                              ? "#FECDD3"
-                              : "#64748B"
-                          }
-                        />
                       </View>
                     </View>
                   );
@@ -1024,29 +1277,53 @@ export default function ActiveOrderTrackerScreen({
               )}
             </ScrollView>
 
-            {/* INPUT ROW */}
-            <View className="flex-row items-center gap-2 border-t border-slate-800 pt-2.5">
+            {/* ONE-TAP QUICK REPLY CHIPS FOR RIDERS */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              className="mb-2.5 max-h-8"
+              keyboardShouldPersistTaps="handled"
+            >
+              <View className="flex-row gap-2">
+                {QUICK_CHAT_REPLIES.map((preset) => (
+                  <TouchableOpacity
+                    key={preset}
+                    onPress={() => handleSendMessage(preset)}
+                    disabled={sendingMsg}
+                    className="rounded-full border border-slate-800 bg-[#111B2A] px-3 py-1.5"
+                    activeOpacity={0.8}
+                  >
+                    <Text className="text-[10px] font-bold text-slate-300">
+                      {preset}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </ScrollView>
+
+            {/* MESSAGE INPUT BAR */}
+            <View className="flex-row items-center gap-2 rounded-2xl border border-slate-800 bg-[#111B2A] px-3 py-2">
               <TextInput
                 value={inputText}
                 onChangeText={setInputText}
                 placeholder={`Message ${receiverName}...`}
                 placeholderTextColor="#64748B"
+                className="flex-1 text-xs font-semibold text-white"
+                onSubmitEditing={() => handleSendMessage()}
                 returnKeyType="send"
-                onSubmitEditing={handleSendMessage}
-                className="flex-1 rounded-2xl border border-slate-800 bg-[#111B2A] px-4 py-3 text-xs text-white"
               />
               <TouchableOpacity
-                onPress={handleSendMessage}
-                disabled={sendingMsg || !inputText.trim()}
-                className={`h-11 w-11 items-center justify-center rounded-2xl shadow-lg ${
+                onPress={() => handleSendMessage()}
+                disabled={!inputText.trim() || sendingMsg}
+                className={`h-9 w-9 items-center justify-center rounded-xl ${
                   inputText.trim() ? "bg-[#E11D48]" : "bg-slate-800"
                 }`}
-                activeOpacity={0.85}
+                activeOpacity={0.8}
               >
                 {sendingMsg ? (
                   <ActivityIndicator size="small" color="#FFFFFF" />
                 ) : (
-                  <Ionicons name="send" size={16} color="#FFFFFF" />
+                  <Ionicons name="send" size={15} color="#FFFFFF" />
                 )}
               </TouchableOpacity>
             </View>

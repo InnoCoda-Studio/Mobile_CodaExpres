@@ -111,31 +111,93 @@ export default function ProfileScreen({
   const [isVerified, setIsVerified] = useState(false);
   const [riderStatus, setRiderStatus] = useState<string | null>(null);
 
-  const resolveImageUrl = useCallback((rawUrl?: string | null) => {
+  // const resolveImageUrl = useCallback(
+  //   (rawUrl?: string | null, bustCache = false) => {
+  //     if (!rawUrl || typeof rawUrl !== "string") return undefined;
+  //     const trimmed = rawUrl.trim();
+  //     if (!trimmed) return undefined;
+
+  //     if (
+  //       trimmed.startsWith("file://") ||
+  //       trimmed.startsWith("content://")
+  //     ) {
+  //       return trimmed;
+  //     }
+
+  //     let fullUrl = trimmed;
+  //     if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+  //       const base = (
+  //         api.defaults.baseURL ||
+  //         process.env.EXPO_PUBLIC_API_URL ||
+  //         ""
+  //       )
+  //         .replace(/\/api\/?$/, "")
+  //         .replace(/\/$/, "");
+  //       const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  //       fullUrl = base ? `${base}${path}` : trimmed;
+  //     }
+
+  //     if (
+  //       bustCache &&
+  //       (fullUrl.startsWith("http://") || fullUrl.startsWith("https://"))
+  //     ) {
+  //       const sep = fullUrl.includes("?") ? "&" : "?";
+  //       return `${fullUrl}${sep}v=${Date.now()}`;
+  //     }
+
+  //     return fullUrl;
+  //   },
+  //   []
+  // );
+
+  const [photoVersion, setPhotoVersion] = useState<number>(Date.now());
+
+const resolveImageUrl = useCallback(
+  (rawUrl?: string | null, version = photoVersion) => {
     if (!rawUrl || typeof rawUrl !== "string") return undefined;
     const trimmed = rawUrl.trim();
     if (!trimmed) return undefined;
+
     if (
-      trimmed.startsWith("http://") ||
-      trimmed.startsWith("https://") ||
       trimmed.startsWith("file://") ||
       trimmed.startsWith("content://")
     ) {
       return trimmed;
     }
-    const base = (api.defaults.baseURL || "")
-      .replace(/\/api\/?$/, "")
-      .replace(/\/$/, "");
-    const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-    return base ? `${base}${path}` : trimmed;
-  }, []);
+
+    let fullUrl = trimmed;
+    if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+      const base = (
+        api.defaults.baseURL ||
+        process.env.EXPO_PUBLIC_API_URL ||
+        ""
+      )
+        .replace(/\/api\/?$/, "")
+        .replace(/\/$/, "");
+      const path = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+      fullUrl = base ? `${base}${path}` : trimmed;
+    }
+
+    if (fullUrl.startsWith("http://") || fullUrl.startsWith("https://")) {
+      const sep = fullUrl.includes("?") ? "&" : "?";
+      return `${fullUrl}${sep}v=${version}`;
+    }
+
+    return fullUrl;
+  },
+  [photoVersion]
+);
+
 
   const applyUserData = useCallback(
-    (rawResponse: any) => {
-      if (!rawResponse) return;
-      const userData = rawResponse.user
+    (
+      rawResponse: any,
+      options?: { fallbackLocalUri?: string; bustCache?: boolean }
+    ) => {
+      if (!rawResponse && !options?.fallbackLocalUri) return;
+      const userData = rawResponse?.user
         ? { ...rawResponse, ...rawResponse.user }
-        : rawResponse;
+        : rawResponse || {};
       const cp = userData.customer_profile || {};
       const rp = userData.rider_profile || {};
 
@@ -163,7 +225,7 @@ export default function ProfileScreen({
           ? `${fName} ${lName}`.trim()
           : rawFull || userData.username || "CodaExpress User";
 
-      setFullName(combinedName);
+      if (combinedName) setFullName(combinedName);
       setPhoneNumber(
         userData.phone_number ||
           userData.phone ||
@@ -176,13 +238,19 @@ export default function ProfileScreen({
       const rawPic =
         cp.profile_picture ||
         cp.avatar ||
+        cp.photo ||
         userData.profile_picture ||
         userData.avatar ||
+        userData.photo ||
+        userData.picture ||
+        userData.image ||
         rp.profile_picture ||
+        rp.avatar ||
         rp.passport_photo ||
         undefined;
 
-      const resolvedPic = resolveImageUrl(rawPic);
+      const resolvedPic =
+        resolveImageUrl(rawPic, options?.bustCache) || options?.fallbackLocalUri;
       if (resolvedPic) {
         setAvatarUri(resolvedPic);
       }
@@ -289,7 +357,7 @@ export default function ProfileScreen({
       if (!permissionResult.granted) {
         Alert.alert(
           "Permission Denied",
-          "Camera roll permission is required to change your profile picture."
+          "Gallery / media permission is required to change your profile picture."
         );
         return;
       }
@@ -298,54 +366,75 @@ export default function ProfileScreen({
         mediaTypes: ["images"],
         allowsEditing: true,
         aspect: [1, 1],
-        quality: 0.8,
+        quality: 0.75,
       });
 
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        const selectedUri = result.assets[0].uri;
-        setAvatarUri(selectedUri);
-        setUploadingPhoto(true);
-
-        const formData = new FormData();
-        const filename = selectedUri.split("/").pop() || "avatar.jpg";
-        const match = /\.(\w+)$/.exec(filename);
-        const ext = match ? match[1].toLowerCase() : "jpg";
-        const type = ext === "jpg" ? "image/jpeg" : `image/${ext}`;
-
-        formData.append("profile_picture", {
-          uri: selectedUri,
-          name: filename,
-          type,
-        } as any);
-
-        const response = await api.patch("auth/users/me/", formData, {
-          headers: {
-            "Content-Type": "multipart/form-data",
-          },
-          transformRequest: (data) => data,
-          timeout: 15000,
-        });
-
-        console.log("PATCH photo response:", JSON.stringify(response.data));
-        const updatedData = response.data || {};
-        applyUserData(updatedData);
-        await AsyncStorage.setItem(
-          PROFILE_CACHE_KEY,
-          JSON.stringify(updatedData)
-        );
-        Alert.alert("Success", "Profile picture saved!");
+      if (result.canceled || !result.assets?.length) {
+        return;
       }
+
+      const selectedUri = result.assets[0].uri;
+      setAvatarUri(selectedUri);
+      setUploadingPhoto(true);
+
+      const filename = selectedUri.split("/").pop() || "avatar.jpg";
+      const match = /\.(\w+)$/.exec(filename);
+      const ext = match ? match[1].toLowerCase() : "jpg";
+      const mimeType =
+        ext === "png"
+          ? "image/png"
+          : ext === "webp"
+          ? "image/webp"
+          : "image/jpeg";
+
+      const formData = new FormData();
+      formData.append("profile_picture", {
+        uri: selectedUri,
+        name: filename.includes(".") ? filename : `${filename}.${ext}`,
+        type: mimeType,
+      } as any);
+
+      const response = await api.patch("auth/users/me/", formData, {
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "multipart/form-data",
+        },
+        transformRequest: (data) => data,
+        timeout: 20000,
+      });
+
+      console.log("PATCH photo response:", JSON.stringify(response.data));
+      const updatedData = response.data || {};
+      applyUserData(updatedData, {
+        fallbackLocalUri: selectedUri,
+        bustCache: true,
+      });
+
+      const cachePayload = {
+        ...updatedData,
+        profile_picture:
+          updatedData.profile_picture ||
+          updatedData.customer_profile?.profile_picture ||
+          selectedUri,
+      };
+      await AsyncStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(cachePayload));
+      Alert.alert("Updated", "Profile picture saved.");
     } catch (error: any) {
+      const status = error?.response?.status;
+      const serverErr = error?.response?.data;
       console.log(
-        "Image upload error:",
-        error?.response?.status,
-        JSON.stringify(error?.response?.data || error?.message)
+        "Profile photo PATCH failed:",
+        status,
+        serverErr || error?.message
       );
+
       Alert.alert(
-        "Upload Error",
-        `Backend returned ${error?.response?.status || "error"}: ${JSON.stringify(
-          error?.response?.data || error?.message
-        )}`
+        "Could Not Update Photo",
+        serverErr
+          ? typeof serverErr === "string"
+            ? serverErr
+            : JSON.stringify(serverErr)
+          : error?.message || "Network or server error while uploading image."
       );
     } finally {
       setUploadingPhoto(false);
@@ -489,9 +578,11 @@ export default function ProfileScreen({
                         <ActivityIndicator size="small" color="#E11D48" />
                       ) : avatarUri ? (
                         <Image
+                          key={avatarUri}
                           source={{ uri: avatarUri }}
                           className="h-full w-full"
                           resizeMode="cover"
+                          onError={() => setAvatarUri(undefined)}
                         />
                       ) : (
                         <Ionicons name="person" size={38} color="#94A3B8" />
@@ -563,7 +654,7 @@ export default function ProfileScreen({
                 </View>
 
                 {/* Read-Only Contact Details Footer */}
-                {(phoneNumber || email) ? (
+                {phoneNumber || email ? (
                   <View className="mt-4 rounded-2xl border border-slate-800/90 bg-[#090D16] px-3.5 py-2.5">
                     {phoneNumber ? (
                       <View className="flex-row items-center py-1">
