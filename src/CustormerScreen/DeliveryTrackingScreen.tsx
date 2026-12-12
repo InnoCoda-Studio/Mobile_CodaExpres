@@ -5,6 +5,7 @@ import {
   Modal,
   Platform,
   ScrollView,
+  Share,
   Text,
   TextInput,
   TouchableOpacity,
@@ -28,6 +29,12 @@ import { formatInternationalPrice } from "../utils/currency";
 const token = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
 if (token) Mapbox.setAccessToken(token);
 
+const VEHICLE_IMAGES = {
+  BICYCLE: require("../../assets/bisycle_move.png"),
+  MOTORCYCLE: require("../../assets/bike-man-on-rider.png"),
+  CAR: require("../../assets/car.png"),
+};
+
 export type DeliveryRoute = { pickup: Place; dropoff: Place };
 export type DeliveryStatus =
   | "searching"
@@ -35,6 +42,7 @@ export type DeliveryStatus =
   | "arriving"
   | "picked_up"
   | "in_transit"
+  | "arrived_dropoff"
   | "delivered"
   | "cancelled";
 export type RiderPosition = [number, number];
@@ -51,7 +59,11 @@ export type DeliveryTrackingData = {
   riderPhone?: string;
   riderRating?: string;
   riderTrips?: number;
-  riderAvatar?: any;
+  riderAvatar?: string | any;
+  vehicleType?: string;
+  vehicleModel?: string;
+  vehiclePhoto?: string | any;
+  plateNumber?: string;
   deliveryPin?: string;
   etaMins?: number;
   distanceKm?: number;
@@ -84,13 +96,44 @@ const mapBackendStatus = (rawStatus?: string): DeliveryStatus => {
   const s = (rawStatus || "").toUpperCase();
   if (s === "SEARCHING" || s === "PENDING") return "searching";
   if (s === "ACCEPTED" || s === "ASSIGNED") return "assigned";
-  if (s === "ARRIVED" || s === "ARRIVING") return "arriving";
+  if (s === "ARRIVED" || s === "ARRIVING" || s === "ARRIVED_PICKUP")
+    return "arriving";
   if (s === "PICKED_UP") return "picked_up";
   if (s === "IN_TRANSIT") return "in_transit";
+  if (s === "ARRIVED_DROPOFF") return "arrived_dropoff";
   if (s === "DELIVERED" || s === "COMPLETED") return "delivered";
   if (s === "CANCELLED") return "cancelled";
-  return "arriving";
+  return "assigned";
 };
+
+const normalizeVehicleCategory = (
+  rawType?: string
+): "BICYCLE" | "MOTORCYCLE" | "CAR" => {
+  const t = (rawType || "").toUpperCase();
+  if (t.includes("BICYCLE") || t.includes("PEDAL")) return "BICYCLE";
+  if (t.includes("CAR") || t.includes("SEDAN") || t.includes("VAN"))
+    return "CAR";
+  return "MOTORCYCLE";
+};
+
+const calcDistanceKm = (a: RiderPosition, b: RiderPosition): number => {
+  const R = 6371;
+  const dLat = ((b[1] - a[1]) * Math.PI) / 180;
+  const dLon = ((b[0] - a[0]) * Math.PI) / 180;
+  const lat1 = (a[1] * Math.PI) / 180;
+  const lat2 = (b[1] * Math.PI) / 180;
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+
+const QUICK_REPLIES = [
+  "I'm outside at the gate",
+  "Please call when you arrive",
+  "Receiver is waiting at dropoff",
+  "Handle parcel with care",
+];
 
 export default function DeliveryTrackingScreen({
   route: propRoute,
@@ -109,6 +152,7 @@ export default function DeliveryTrackingScreen({
 
   const cameraRef = useRef<Mapbox.Camera>(null);
   const chatScrollRef = useRef<ScrollView>(null);
+  const currentUserIdRef = useRef<number | null>(null);
 
   const [chatOpen, setChatOpen] = useState(false);
   const [draft, setDraft] = useState("");
@@ -117,11 +161,23 @@ export default function DeliveryTrackingScreen({
   const [copied, setCopied] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [isMinimized, setIsMinimized] = useState(false);
+  const [routeLineCoords, setRouteLineCoords] = useState<RiderPosition[]>([]);
+  const [followRider, setFollowRider] = useState(true);
 
-  const paramOrderId = navRoute.params?.orderId;
-  const paramDropoffPin = navRoute.params?.dropoffPin;
+  const params = (navRoute.params || {}) as Record<string, any>;
+  const paramOrderId = params.orderId;
+  const paramDropoffPin = params.dropoffPin;
+  const paramPickupCoords: RiderPosition | undefined = validCoords(
+    params.pickupCoords
+  )
+    ? params.pickupCoords
+    : undefined;
+  const paramDropoffCoords: RiderPosition | undefined = validCoords(
+    params.dropoffCoords
+  )
+    ? params.dropoffCoords
+    : undefined;
 
-  // Live backend tracking state
   const [liveTracking, setLiveTracking] = useState<DeliveryTrackingData | null>(
     null
   );
@@ -137,6 +193,10 @@ export default function DeliveryTrackingScreen({
       const orderObj = data.order || data;
       const riderObj = data.rider || orderObj.rider || {};
 
+      if (orderObj.customer && typeof orderObj.customer === "number") {
+        currentUserIdRef.current = orderObj.customer;
+      }
+
       const parsedFare = Number(
         orderObj.dynamic_earnings ??
           orderObj.base_earnings ??
@@ -145,91 +205,157 @@ export default function DeliveryTrackingScreen({
           0
       );
 
-      const rLat = Number(riderObj.lat ?? riderObj.latitude);
-      const rLng = Number(riderObj.lng ?? riderObj.longitude);
+      const rLat = Number(riderObj.latitude ?? riderObj.lat);
+      const rLng = Number(riderObj.longitude ?? riderObj.lng);
       const riderCoords: RiderPosition | undefined =
         Number.isFinite(rLat) && Number.isFinite(rLng) && rLat !== 0
           ? [rLng, rLat]
           : undefined;
 
+      const pLat = Number(orderObj.pickup_latitude ?? orderObj.pickup_lat);
+      const pLng = Number(orderObj.pickup_longitude ?? orderObj.pickup_lng);
+      const dLat = Number(orderObj.dropoff_latitude ?? orderObj.dropoff_lat);
+      const dLng = Number(orderObj.dropoff_longitude ?? orderObj.dropoff_lng);
+
+      const resolvedPickup: RiderPosition =
+        Number.isFinite(pLat) && Number.isFinite(pLng) && pLat !== 0
+          ? [pLng, pLat]
+          : paramPickupCoords || [3.3792, 6.5244];
+      const resolvedDropoff: RiderPosition =
+        Number.isFinite(dLat) && Number.isFinite(dLng) && dLat !== 0
+          ? [dLng, dLat]
+          : paramDropoffCoords || [3.385, 6.528];
+
+      const mappedStatus = mapBackendStatus(data.status || orderObj.status);
+
+      let computedEta = Number(riderObj.eta_mins || 0);
+      if (riderCoords) {
+        const target = ["picked_up", "in_transit", "arrived_dropoff"].includes(
+          mappedStatus
+        )
+          ? resolvedDropoff
+          : resolvedPickup;
+        const kmLeft = calcDistanceKm(riderCoords, target);
+        const speedKmh =
+          normalizeVehicleCategory(
+            riderObj.vehicle_type || orderObj.required_vehicle
+          ) === "BICYCLE"
+            ? 14
+            : 28;
+        computedEta = Math.max(1, Math.round((kmLeft / speedKmh) * 60));
+      } else if (!computedEta) {
+        computedEta = 4;
+      }
+
       setLiveTracking({
         orderId: String(orderObj.id || orderId),
-        status: mapBackendStatus(data.status || orderObj.status),
+        status: mappedStatus,
         riderName: riderObj.full_name || riderObj.name || "Assigned Rider",
         riderPhone: riderObj.phone_number || riderObj.phone || "",
         riderRating: String(riderObj.rating || "4.9"),
-        riderTrips: Number(riderObj.total_trips || 120),
+        riderTrips: Number(riderObj.total_trips || 0),
+        riderAvatar: riderObj.avatar || null,
+        vehicleType:
+          riderObj.vehicle_type || orderObj.required_vehicle || "MOTORCYCLE",
+        vehicleModel: riderObj.vehicle_model || "",
+        vehiclePhoto: riderObj.vehicle_photo || null,
+        plateNumber: riderObj.plate_number || "",
         deliveryPin: String(
           orderObj.dropoff_pin ||
             orderObj.verification_pin ||
             paramDropoffPin ||
-            "4829"
+            ""
         ),
-        etaMins: Number(riderObj.eta_mins || 4),
+        etaMins: computedEta,
         distanceKm: Number(orderObj.distance_km || 0),
         riderCoordinates: riderCoords,
         fareAmount: parsedFare,
-        bankName: riderObj.bank_name || "Moniepoint MFB",
-        accountNumber: riderObj.account_number || "8132347170",
-        accountName: riderObj.account_name || riderObj.full_name || "CodaExpress Rider",
+        bankName: riderObj.bank_name || "",
+        accountNumber: riderObj.account_number || "",
+        accountName:
+          riderObj.account_name || riderObj.full_name || "CodaExpress Rider",
       });
 
-      const pLat = Number(orderObj.pickup_lat);
-      const pLng = Number(orderObj.pickup_lng);
-      const dLat = Number(orderObj.dropoff_lat);
-      const dLng = Number(orderObj.dropoff_lng);
-
-      if (orderObj.pickup_address || orderObj.dropoff_address) {
-        setLiveRoute({
-          pickup: {
-            id: "pickup",
-            name: orderObj.pickup_address || "Pickup Location",
-            address: orderObj.pickup_address || "Pickup Location",
-            coordinates:
-              Number.isFinite(pLat) && Number.isFinite(pLng) && pLat !== 0
-                ? [pLng, pLat]
-                : [3.3792, 6.5244],
-          },
-          dropoff: {
-            id: "dropoff",
-            name: orderObj.dropoff_address || "Dropoff Location",
-            address: orderObj.dropoff_address || "Dropoff Location",
-            coordinates:
-              Number.isFinite(dLat) && Number.isFinite(dLng) && dLat !== 0
-                ? [dLng, dLat]
-                : [3.385, 6.528],
-          },
-        });
-      }
+      setLiveRoute({
+        pickup: {
+          id: "pickup",
+          name: orderObj.pickup_address || "Pickup Location",
+          address: orderObj.pickup_address || "Pickup Location",
+          coordinates: resolvedPickup,
+        },
+        dropoff: {
+          id: "dropoff",
+          name: orderObj.dropoff_address || "Dropoff Location",
+          address: orderObj.dropoff_address || "Dropoff Location",
+          coordinates: resolvedDropoff,
+        },
+      });
     } catch (err) {
       console.log("Delivery tracking poll note:", err);
     }
-  }, [orderId, paramDropoffPin, propTracking]);
+  }, [
+    orderId,
+    paramDropoffPin,
+    paramPickupCoords,
+    paramDropoffCoords,
+    propTracking,
+  ]);
+
+  const fetchChatMessages = useCallback(async () => {
+    if (chatMessages) return;
+    try {
+      const res = await api.get(`/orders/${orderId}/messages/`);
+      const list = Array.isArray(res.data) ? res.data : res.data?.results || [];
+      const mapped: ChatMessage[] = list.map((m: any) => {
+        const isCustomer =
+          m.sender_role === "CUSTOMER" ||
+          (currentUserIdRef.current !== null &&
+            Number(m.sender) === currentUserIdRef.current);
+        return {
+          id: String(m.id),
+          sender: isCustomer ? "customer" : "rider",
+          text: m.message_text || m.message || m.text || m.content || "",
+          time: m.created_at
+            ? new Date(m.created_at).toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              })
+            : "",
+        };
+      });
+      setLocalMessages(mapped);
+    } catch (err) {
+      console.log("Fetch chat messages note:", err);
+    }
+  }, [orderId, chatMessages]);
 
   useEffect(() => {
     if (propTracking) return;
     fetchLiveOrderStatus();
-    const interval = setInterval(fetchLiveOrderStatus, 4000);
+    const interval = setInterval(fetchLiveOrderStatus, 3000);
     return () => clearInterval(interval);
   }, [fetchLiveOrderStatus, propTracking]);
 
-  // Unified Tracking & Route Objects
+  useEffect(() => {
+    if (!chatOpen || chatMessages) return;
+    fetchChatMessages();
+    const chatInterval = setInterval(fetchChatMessages, 3000);
+    return () => clearInterval(chatInterval);
+  }, [chatOpen, chatMessages, fetchChatMessages]);
+
   const tracking: DeliveryTrackingData = propTracking ||
     liveTracking || {
       orderId,
-      status: "arriving",
+      status: "assigned",
       riderName: "Assigned Rider",
       riderPhone: "",
       riderRating: "5.0",
-      riderTrips: 120,
-      deliveryPin: paramDropoffPin || "4829",
+      riderTrips: 0,
+      vehicleType: vehicle?.id || "MOTORCYCLE",
+      deliveryPin: paramDropoffPin || "",
       etaMins: 4,
-      distanceKm: 2.1,
-      riderCoordinates: [3.382, 6.526],
+      distanceKm: 0,
       fareAmount: 0,
-      bankName: "Moniepoint MFB",
-      accountNumber: "8132347170",
-      accountName: "CodaExpress Rider",
     };
 
   const route = propRoute ||
@@ -238,13 +364,13 @@ export default function DeliveryTrackingScreen({
         id: "p1",
         name: "Pickup Location",
         address: "Pickup Location",
-        coordinates: [3.3792, 6.5244],
+        coordinates: paramPickupCoords || [3.3792, 6.5244],
       },
       dropoff: {
         id: "d1",
         name: "Dropoff Location",
         address: "Dropoff Location",
-        coordinates: [3.385, 6.528],
+        coordinates: paramDropoffCoords || [3.385, 6.528],
       },
     };
 
@@ -253,19 +379,84 @@ export default function DeliveryTrackingScreen({
   const hasPickup = validCoords(pickup);
   const hasDropoff = validCoords(dropoff);
   const hasRider = validCoords(tracking.riderCoordinates);
+
+  const vehicleCategory = normalizeVehicleCategory(
+    tracking.vehicleType || vehicle?.id
+  );
+  const isBicycle = vehicleCategory === "BICYCLE";
+  const vehicleAsset = VEHICLE_IMAGES[vehicleCategory];
+
+  const isPickedUpOrBeyond = [
+    "picked_up",
+    "in_transit",
+    "arrived_dropoff",
+    "delivered",
+  ].includes(tracking.status);
+  const canCancel =
+    !isPickedUpOrBeyond && tracking.status !== "cancelled";
+
   const assigned =
     !["searching", "cancelled"].includes(tracking.status) &&
     !!tracking.riderName;
   const messages = chatMessages ?? localMessages;
   const canChat = assigned && tracking.status !== "delivered";
 
-  const accountNumber = tracking.accountNumber || "8132347170";
-  const bankName = tracking.bankName || "Moniepoint MFB";
+  const accountNumber = tracking.accountNumber || "";
+  const bankName = tracking.bankName || "";
   const accountName = tracking.accountName || tracking.riderName || "Rider";
   const formattedFare =
     tracking.fareAmount && tracking.fareAmount > 0
       ? formatInternationalPrice(tracking.fareAmount)
-      : vehicle?.price || "";
+      : params.price || vehicle?.price || "";
+
+  useEffect(() => {
+    if (!token || !hasPickup || !hasDropoff) return;
+    const origin = hasRider ? tracking.riderCoordinates! : pickup;
+    const destination = isPickedUpOrBeyond ? dropoff : pickup;
+
+    const startPt =
+      calcDistanceKm(origin, destination) < 0.05 ? pickup : origin;
+    const endPt =
+      calcDistanceKm(origin, destination) < 0.05 ? dropoff : destination;
+
+    const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${startPt[0]},${startPt[1]};${endPt[0]},${endPt[1]}?geometries=geojson&overview=full&access_token=${encodeURIComponent(
+      token
+    )}`;
+
+    fetch(url)
+      .then((r) => r.json())
+      .then((d) => {
+        const coords = d?.routes?.[0]?.geometry?.coordinates;
+        if (Array.isArray(coords) && coords.length > 1) {
+          setRouteLineCoords(coords);
+        } else {
+          setRouteLineCoords([startPt, endPt]);
+        }
+      })
+      .catch(() => setRouteLineCoords([startPt, endPt]));
+  }, [
+    hasPickup,
+    hasDropoff,
+    hasRider,
+    tracking.riderCoordinates?.[0],
+    tracking.riderCoordinates?.[1],
+    isPickedUpOrBeyond,
+  ]);
+
+  useEffect(() => {
+    if (followRider && hasRider && cameraRef.current) {
+      cameraRef.current.setCamera({
+        centerCoordinate: tracking.riderCoordinates!,
+        zoomLevel: 15,
+        animationDuration: 900,
+      });
+    }
+  }, [
+    followRider,
+    hasRider,
+    tracking.riderCoordinates?.[0],
+    tracking.riderCoordinates?.[1],
+  ]);
 
   useEffect(() => {
     const showSub = Keyboard.addListener(
@@ -299,10 +490,34 @@ export default function DeliveryTrackingScreen({
   ]);
 
   const handleCopyAccount = () => {
+    if (!accountNumber) return;
     Clipboard.setString(accountNumber);
     setCopied(true);
     Alert.alert("Copied!", "Account number copied to clipboard.");
     setTimeout(() => setCopied(false), 3000);
+  };
+
+  const handleSharePinWithReceiver = async () => {
+    const vehicleDesc = isBicycle
+      ? "Bicycle Dispatch"
+      : `${tracking.vehicleModel || vehicleCategory}${
+          tracking.plateNumber ? ` (${tracking.plateNumber})` : ""
+        }`;
+    const msg =
+      `CodaExpress Delivery Update (Order #${tracking.orderId})\n` +
+      `Rider: ${tracking.riderName || "Assigned Rider"}\n` +
+      `Vehicle: ${vehicleDesc}\n` +
+      (tracking.riderPhone ? `Phone: ${tracking.riderPhone}\n` : "") +
+      (tracking.deliveryPin
+        ? `Dropoff Verification PIN: ${tracking.deliveryPin}\n(Give this PIN to the rider only when you receive your parcel)`
+        : "");
+
+    try {
+      await Share.share({ message: msg });
+    } catch {
+      Clipboard.setString(msg);
+      Alert.alert("Copied", "Delivery & PIN details copied to clipboard.");
+    }
   };
 
   const handleCallRider = () => {
@@ -343,12 +558,24 @@ export default function DeliveryTrackingScreen({
   };
 
   const handleCancelOrder = async () => {
+    if (!canCancel) {
+      Alert.alert(
+        "Cannot Cancel",
+        "Your package has already been picked up and is in transit."
+      );
+      return;
+    }
     try {
       await api.patch(`/orders/${tracking.orderId}/status/`, {
         status: "CANCELLED",
       });
-    } catch (err) {
-      console.log("Cancel delivery error:", err);
+    } catch (err: any) {
+      Alert.alert(
+        "Unable to Cancel",
+        err?.response?.data?.error ||
+          "This order can no longer be cancelled at its current stage."
+      );
+      return;
     }
     if (onBack) {
       onBack();
@@ -357,28 +584,20 @@ export default function DeliveryTrackingScreen({
     }
   };
 
-  const sendMessage = async () => {
-    const text = draft.trim();
+  const sendMessage = async (overrideText?: string) => {
+    const text = (overrideText ?? draft).trim();
     if (!text || sending || !canChat) return;
     setSending(true);
     try {
       if (onSendMessage) {
         await onSendMessage(text, tracking.orderId);
       } else {
-        setLocalMessages((prev) => [
-          ...prev,
-          {
-            id: `${Date.now()}-${prev.length}`,
-            sender: "customer",
-            text,
-            time: new Date().toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-            }),
-          },
-        ]);
+        await api.post(`/orders/${tracking.orderId}/messages/`, {
+          message_text: text,
+        });
+        await fetchChatMessages();
       }
-      setDraft("");
+      if (!overrideText) setDraft("");
     } catch {
       Alert.alert("Error", "Message could not be sent.");
     } finally {
@@ -395,16 +614,45 @@ export default function DeliveryTrackingScreen({
       case "picked_up":
       case "in_transit":
         return "Package picked up! Rider is en route to dropoff";
+      case "arrived_dropoff":
+        return "Rider is at dropoff! Share your 4-digit PIN to complete";
       case "delivered":
         return "Package delivered successfully!";
+      case "cancelled":
+        return "This delivery order was cancelled";
       default:
         return "Rider is on the way to your location";
     }
   };
 
+  const currentStepIndex = (() => {
+    if (tracking.status === "delivered") return 3;
+    if (
+      ["picked_up", "in_transit", "arrived_dropoff"].includes(tracking.status)
+    )
+      return 2;
+    if (tracking.status === "arriving") return 1;
+    return 0;
+  })();
+
+  const routeShape = useMemo(
+    () =>
+      routeLineCoords.length > 1
+        ? {
+            type: "Feature" as const,
+            properties: {},
+            geometry: {
+              type: "LineString" as const,
+              coordinates: routeLineCoords,
+            },
+          }
+        : null,
+    [routeLineCoords]
+  );
+
   return (
     <View className="flex-1 bg-[#06090F]">
-      {/* 1. MAPBOX MAP BACKGROUND */}
+      {/* 1. LIVE MAPBOX MAP WITH REAL-TIME RIDER VEHICLE MARKER & POLYLINE */}
       <View className="absolute inset-0 bg-[#0B101D]">
         {token ? (
           <Mapbox.MapView
@@ -413,90 +661,132 @@ export default function DeliveryTrackingScreen({
             scaleBarEnabled={false}
             logoEnabled={false}
             attributionEnabled={false}
+            onTouchStart={() => setFollowRider(false)}
           >
             <Mapbox.Camera
               ref={cameraRef}
-              zoomLevel={14.5}
+              zoomLevel={14.8}
               centerCoordinate={center}
             />
+
+            {routeShape && (
+              <Mapbox.ShapeSource id="liveRouteSource" shape={routeShape}>
+                <Mapbox.LineLayer
+                  id="liveRouteLine"
+                  style={{
+                    lineColor: isPickedUpOrBeyond ? "#10B981" : "#38BDF8",
+                    lineWidth: 4,
+                    lineCap: "round",
+                    lineJoin: "round",
+                  }}
+                />
+              </Mapbox.ShapeSource>
+            )}
+
             {hasPickup && (
               <Mapbox.MarkerView id="pickup-marker" coordinate={pickup}>
-                <View className="w-8 h-8 rounded-full bg-[#10B981] border-2 border-white items-center justify-center">
+                <View className="w-8 h-8 rounded-full bg-[#10B981] border-2 border-white items-center justify-center shadow-lg">
                   <Ionicons name="radio-button-on" size={14} color="#FFF" />
                 </View>
               </Mapbox.MarkerView>
             )}
+
             {hasDropoff && (
               <Mapbox.MarkerView id="dropoff-marker" coordinate={dropoff}>
-                <View className="w-8 h-8 rounded-full bg-[#E11D48] border-2 border-white items-center justify-center">
+                <View className="w-8 h-8 rounded-full bg-[#E11D48] border-2 border-white items-center justify-center shadow-lg">
                   <Ionicons name="location" size={16} color="#FFF" />
                 </View>
               </Mapbox.MarkerView>
             )}
+
             {hasRider && (
               <Mapbox.MarkerView
-                id="rider-marker"
+                id="rider-live-marker"
                 coordinate={tracking.riderCoordinates!}
+                anchor={{ x: 0.5, y: 0.5 }}
               >
-                <View className="w-10 h-10 rounded-full bg-[#090D16] border-2 border-[#E11D48] items-center justify-center shadow-xl">
-                  <Ionicons name="bicycle" size={20} color="#E11D48" />
+                <View className="items-center">
+                  <View className="w-12 h-12 rounded-full bg-[#090D16] border-2 border-[#38BDF8] items-center justify-center shadow-2xl p-1.5">
+                    <Image
+                      source={vehicleAsset}
+                      style={{ width: 32, height: 32 }}
+                      resizeMode="contain"
+                    />
+                  </View>
+                  <View className="bg-slate-950/95 border border-slate-700 px-2 py-0.5 rounded-full mt-1">
+                    <Text className="text-white text-[9px] font-black">
+                      {tracking.riderName?.split(" ")[0] || "Rider"} •{" "}
+                      {tracking.etaMins || 4}m
+                    </Text>
+                  </View>
                 </View>
               </Mapbox.MarkerView>
             )}
           </Mapbox.MapView>
         ) : (
           <View className="flex-1 items-center justify-center">
-            <Text className="text-slate-500 text-xs">
-              Mapbox Token Missing
-            </Text>
+            <Text className="text-slate-500 text-xs">Mapbox Token Missing</Text>
           </View>
         )}
       </View>
 
-      {/* 2. FLOATING TOP STATUS CARD */}
+      {/* 2. FLOATING TOP STATUS CARD + RECENTER BUTTON */}
       <View
-        className="absolute left-4 right-4 z-10 bg-slate-950/90 border border-slate-800 px-4 py-3 rounded-2xl flex-row items-center justify-between shadow-2xl"
+        className="absolute left-4 right-4 z-10 flex-row items-center gap-2"
         style={{ top: insets.top + 10 }}
       >
-        <TouchableOpacity
-          onPress={handleBackPress}
-          className="w-9 h-9 rounded-full bg-slate-900 items-center justify-center border border-slate-800"
-          activeOpacity={0.8}
-        >
-          <Ionicons name="arrow-back" size={18} color="#FFFFFF" />
-        </TouchableOpacity>
+        <View className="flex-1 bg-slate-950/90 border border-slate-800 px-3.5 py-2.5 rounded-2xl flex-row items-center justify-between shadow-2xl">
+          <TouchableOpacity
+            onPress={handleBackPress}
+            className="w-9 h-9 rounded-full bg-slate-900 items-center justify-center border border-slate-800"
+            activeOpacity={0.8}
+          >
+            <Ionicons name="arrow-back" size={18} color="#FFFFFF" />
+          </TouchableOpacity>
 
-        <View className="flex-1 mx-3">
-          <Text className="text-white text-xs font-bold" numberOfLines={1}>
-            {tracking.status === "delivered"
-              ? "Delivery Completed"
-              : `Rider arriving in ~${tracking.etaMins || 4} min`}
-          </Text>
-          <Text className="text-slate-400 text-[10px]">
-            {vehicle?.name ? `${vehicle.name} • ` : ""}Order #{tracking.orderId}
-          </Text>
+          <View className="flex-1 mx-3">
+            <Text className="text-white text-xs font-bold" numberOfLines={1}>
+              {tracking.status === "delivered"
+                ? "Delivery Completed"
+                : tracking.status === "arrived_dropoff"
+                ? "Rider at Dropoff"
+                : isPickedUpOrBeyond
+                ? `Dropoff in ~${tracking.etaMins || 4} min`
+                : `Pickup in ~${tracking.etaMins || 4} min`}
+            </Text>
+            <Text className="text-slate-400 text-[10px]">
+              Order #{tracking.orderId} •{" "}
+              {hasRider ? "Live GPS Active" : "Connecting GPS..."}
+            </Text>
+          </View>
+
+          <TouchableOpacity
+            onPress={() => {
+              setFollowRider(true);
+              (onRefresh || fetchLiveOrderStatus)();
+            }}
+            className="w-9 h-9 rounded-full bg-slate-900 items-center justify-center border border-slate-800"
+            activeOpacity={0.8}
+          >
+            <Ionicons
+              name="locate"
+              size={17}
+              color={followRider ? "#38BDF8" : "#FFFFFF"}
+            />
+          </TouchableOpacity>
         </View>
-
-        <TouchableOpacity
-          onPress={onRefresh || fetchLiveOrderStatus}
-          className="w-9 h-9 rounded-full bg-slate-900 items-center justify-center border border-slate-800"
-          activeOpacity={0.8}
-        >
-          <Ionicons name="refresh" size={16} color="#FFFFFF" />
-        </TouchableOpacity>
       </View>
 
       {/* 3. BOTTOM TRACKING SHEET */}
       <ScrollView
         className={`absolute bottom-0 left-0 right-0 bg-[#090D16] rounded-t-[32px] border-t border-slate-800 px-5 pt-2 z-10 ${
-          isMinimized ? "max-h-[110px]" : "max-h-[75%]"
+          isMinimized ? "max-h-[108px]" : "max-h-[76%]"
         }`}
         contentContainerStyle={{
           paddingBottom: Math.max(insets.bottom + 20, 30),
         }}
         showsVerticalScrollIndicator={false}
       >
-        {/* DRAG / MINIMIZE HANDLE BAR */}
         <TouchableOpacity
           onPress={() => setIsMinimized(!isMinimized)}
           className="items-center py-2 mb-1"
@@ -506,8 +796,8 @@ export default function DeliveryTrackingScreen({
           <View className="flex-row items-center gap-1">
             <Text className="text-[#94A3B8] text-[10px] font-bold uppercase">
               {isMinimized
-                ? "Tap to expand details"
-                : "Tap to minimize for map"}
+                ? "Tap to expand rider & PIN details"
+                : "Tap to minimize for full map"}
             </Text>
             <Ionicons
               name={isMinimized ? "chevron-up" : "chevron-down"}
@@ -519,69 +809,128 @@ export default function DeliveryTrackingScreen({
 
         {!isMinimized && (
           <>
-            {/* STATUS HEADER BANNER */}
-            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3.5 mb-3 flex-row items-center gap-3">
-              <View className="w-9 h-9 rounded-xl bg-[#E11D48]/10 items-center justify-center">
-                <Ionicons name="navigate" size={18} color="#E11D48" />
-              </View>
-              <Text className="text-white text-xs font-bold flex-1">
-                {getStatusBannerText()}
-              </Text>
-            </View>
-
-            {/* 4-DIGIT DROPOFF VERIFICATION PIN CARD */}
-            {tracking.deliveryPin && (
-              <View className="bg-[#111B2A] border border-emerald-500/30 rounded-2xl p-3.5 mb-4 flex-row items-center justify-between">
-                <View className="flex-1 pr-2">
-                  <Text className="text-white text-xs font-extrabold">
-                    Dropoff Verification PIN
-                  </Text>
-                  <Text className="text-slate-400 text-[10px] mt-0.5">
-                    Share this code with your rider only upon delivery
-                  </Text>
+            {/* 4-STEP VISUAL PROGRESS BAR */}
+            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3.5 mb-3">
+              <View className="flex-row items-center gap-2.5 mb-3">
+                <View className="w-8 h-8 rounded-xl bg-[#E11D48]/15 items-center justify-center">
+                  <Ionicons name="navigate" size={16} color="#E11D48" />
                 </View>
-                <View className="bg-emerald-500/15 border border-emerald-500/40 px-3.5 py-2 rounded-xl">
-                  <Text className="text-emerald-400 text-base font-black tracking-widest">
-                    {tracking.deliveryPin}
-                  </Text>
-                </View>
-              </View>
-            )}
-
-            {/* RIDER & QUICK ACTIONS ROW */}
-            <View className="flex-row items-center justify-between mb-5">
-              <View className="items-center">
-                <View className="w-14 h-14 rounded-full bg-slate-800 border-2 border-[#E11D48] overflow-hidden items-center justify-center relative">
-                  {tracking.riderAvatar ? (
-                    <Image
-                      source={tracking.riderAvatar}
-                      className="w-full h-full"
-                    />
-                  ) : (
-                    <Ionicons name="person" size={28} color="#94A3B8" />
-                  )}
-                  <View className="absolute bottom-0 right-0 bg-amber-500 px-1 rounded-full flex-row items-center">
-                    <Text className="text-black text-[9px] font-black">
-                      ★ {tracking.riderRating || "5.0"}
-                    </Text>
-                  </View>
-                </View>
-                <Text className="text-white text-xs font-bold mt-1">
-                  {tracking.riderName || "Assigned Rider"}
+                <Text className="text-white text-xs font-bold flex-1">
+                  {getStatusBannerText()}
                 </Text>
               </View>
 
-              {/* ACTION BUTTONS */}
-              <View className="flex-row items-center gap-4">
+              <View className="flex-row items-center justify-between gap-1.5">
+                {["Accepted", "At Pickup", "In Transit", "Delivered"].map(
+                  (label, idx) => {
+                    const active = idx <= currentStepIndex;
+                    return (
+                      <View key={label} className="flex-1">
+                        <View
+                          className={`h-1.5 rounded-full mb-1 ${
+                            active ? "bg-emerald-500" : "bg-slate-800"
+                          }`}
+                        />
+                        <Text
+                          className={`text-[9px] font-bold text-center ${
+                            active ? "text-emerald-400" : "text-slate-500"
+                          }`}
+                        >
+                          {label}
+                        </Text>
+                      </View>
+                    );
+                  }
+                )}
+              </View>
+            </View>
+
+            {/* RIDER IDENTITY + VEHICLE IMAGE & PLATE NUMBER CARD */}
+            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-3">
+              <View className="flex-row items-center justify-between">
+                <View className="flex-row items-center flex-1 pr-2">
+                  <View className="w-16 h-16 rounded-full bg-slate-800 border-2 border-[#E11D48] overflow-hidden items-center justify-center">
+                    {tracking.riderAvatar ? (
+                      <Image
+                        source={
+                          typeof tracking.riderAvatar === "string"
+                            ? { uri: tracking.riderAvatar }
+                            : tracking.riderAvatar
+                        }
+                        className="w-full h-full"
+                        resizeMode="cover"
+                      />
+                    ) : (
+                      <Ionicons name="person" size={30} color="#94A3B8" />
+                    )}
+                  </View>
+
+                  <View className="ml-3 flex-1">
+                    <Text
+                      className="text-white text-base font-black"
+                      numberOfLines={1}
+                    >
+                      {tracking.riderName || "Assigned Rider"}
+                    </Text>
+                    <View className="flex-row items-center mt-0.5">
+                      <Ionicons name="star" size={12} color="#F59E0B" />
+                      <Text className="text-amber-400 text-xs font-extrabold ml-1">
+                        {tracking.riderRating || "5.0"}
+                      </Text>
+                      <Text className="text-slate-400 text-[11px] ml-1.5">
+                        ({tracking.riderTrips || 0} trips)
+                      </Text>
+                    </View>
+                    {!!tracking.vehicleModel && (
+                      <Text
+                        className="text-slate-300 text-[11px] font-semibold mt-0.5"
+                        numberOfLines={1}
+                      >
+                        {tracking.vehicleModel}
+                      </Text>
+                    )}
+                  </View>
+                </View>
+
+                <View className="items-center bg-slate-900/90 border border-slate-800 rounded-2xl px-3 py-2">
+                  <Image
+                    source={
+                      tracking.vehiclePhoto
+                        ? typeof tracking.vehiclePhoto === "string"
+                          ? { uri: tracking.vehiclePhoto }
+                          : tracking.vehiclePhoto
+                        : vehicleAsset
+                    }
+                    style={{ width: 52, height: 38 }}
+                    resizeMode="contain"
+                  />
+                  {isBicycle ? (
+                    <View className="bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-md mt-1">
+                      <Text className="text-emerald-400 text-[9px] font-extrabold uppercase">
+                        Bicycle
+                      </Text>
+                    </View>
+                  ) : (
+                    <View className="bg-slate-800 border border-slate-600 px-2 py-0.5 rounded-md mt-1">
+                      <Text className="text-white text-[10px] font-black tracking-wider uppercase">
+                        {tracking.plateNumber || "PLATE N/A"}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              </View>
+
+              {/* ACTION BUTTONS: CALL, CHAT, SHARE PIN, SAFETY */}
+              <View className="flex-row items-center justify-around pt-4 mt-4 border-t border-slate-800/80">
                 <TouchableOpacity
                   onPress={handleCallRider}
                   className="items-center"
                 >
-                  <View className="w-12 h-12 rounded-full bg-emerald-500 items-center justify-center shadow-lg">
-                    <Ionicons name="call" size={20} color="#FFFFFF" />
+                  <View className="w-11 h-11 rounded-full bg-emerald-500 items-center justify-center shadow-lg">
+                    <Ionicons name="call" size={19} color="#FFFFFF" />
                   </View>
                   <Text className="text-slate-300 text-[10px] font-bold mt-1">
-                    Call driver
+                    Call
                   </Text>
                 </TouchableOpacity>
 
@@ -589,15 +938,30 @@ export default function DeliveryTrackingScreen({
                   onPress={() => setChatOpen(true)}
                   className="items-center"
                 >
-                  <View className="w-12 h-12 rounded-full bg-sky-500 items-center justify-center shadow-lg">
+                  <View className="w-11 h-11 rounded-full bg-sky-500 items-center justify-center shadow-lg relative">
                     <Ionicons
                       name="chatbubble-ellipses"
-                      size={20}
+                      size={19}
                       color="#FFFFFF"
                     />
+                    {messages.length > 0 && (
+                      <View className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[#E11D48] border border-slate-900" />
+                    )}
                   </View>
                   <Text className="text-slate-300 text-[10px] font-bold mt-1">
                     Chat
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={handleSharePinWithReceiver}
+                  className="items-center"
+                >
+                  <View className="w-11 h-11 rounded-full bg-indigo-500 items-center justify-center shadow-lg">
+                    <Ionicons name="share-social" size={19} color="#FFFFFF" />
+                  </View>
+                  <Text className="text-slate-300 text-[10px] font-bold mt-1">
+                    Share PIN
                   </Text>
                 </TouchableOpacity>
 
@@ -618,10 +982,10 @@ export default function DeliveryTrackingScreen({
                   }
                   className="items-center"
                 >
-                  <View className="w-12 h-12 rounded-full bg-rose-600 items-center justify-center shadow-lg">
+                  <View className="w-11 h-11 rounded-full bg-rose-600 items-center justify-center shadow-lg">
                     <Ionicons
                       name="shield-checkmark"
-                      size={20}
+                      size={19}
                       color="#FFFFFF"
                     />
                   </View>
@@ -632,62 +996,72 @@ export default function DeliveryTrackingScreen({
               </View>
             </View>
 
-            {/* PICKUP NOTES CARD */}
-            <TouchableOpacity
-              onPress={() => setChatOpen(true)}
-              className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3.5 mb-4 flex-row items-center justify-between"
-              activeOpacity={0.8}
-            >
-              <View className="flex-row items-center gap-3">
-                <Ionicons
-                  name="chatbox-ellipses-outline"
-                  size={18}
-                  color="#94A3B8"
-                />
-                <Text className="text-slate-300 text-xs font-bold">
-                  Send pickup notes to driver
-                </Text>
+            {/* 4-DIGIT DROPOFF VERIFICATION PIN CARD */}
+            {!!tracking.deliveryPin && (
+              <View className="bg-[#111B2A] border border-emerald-500/30 rounded-2xl p-3.5 mb-3 flex-row items-center justify-between">
+                <View className="flex-1 pr-2">
+                  <Text className="text-white text-xs font-extrabold">
+                    Dropoff Verification PIN
+                  </Text>
+                  <Text className="text-slate-400 text-[10px] mt-0.5">
+                    Share only when the parcel arrives safely at dropoff
+                  </Text>
+                </View>
+                <View className="bg-emerald-500/15 border border-emerald-500/40 px-3.5 py-2 rounded-xl">
+                  <Text className="text-emerald-400 text-base font-black tracking-widest">
+                    {tracking.deliveryPin}
+                  </Text>
+                </View>
               </View>
-              <Ionicons name="chevron-forward" size={16} color="#64748B" />
-            </TouchableOpacity>
+            )}
 
             {/* DIRECT PAY TO DRIVER / BANK TRANSFER CARD */}
-            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-4">
-              <Text className="text-white text-base font-extrabold mb-3">
+            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-3">
+              <Text className="text-white text-sm font-extrabold mb-2.5">
                 Pay directly to rider {formattedFare}
               </Text>
 
-              <View className="flex-row items-center gap-3 mb-4">
-                <View className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 items-center justify-center">
-                  <Ionicons name="card-outline" size={18} color="#10B981" />
-                </View>
-                <View className="flex-1">
-                  <Text className="text-white text-sm font-black tracking-widest">
-                    {accountNumber}
-                  </Text>
-                  <Text className="text-slate-400 text-[11px]">
-                    {bankName} • {accountName}
-                  </Text>
-                </View>
-              </View>
+              {accountNumber ? (
+                <>
+                  <View className="flex-row items-center gap-3 mb-3">
+                    <View className="w-10 h-10 rounded-xl bg-slate-900 border border-slate-800 items-center justify-center">
+                      <Ionicons name="card-outline" size={18} color="#10B981" />
+                    </View>
+                    <View className="flex-1">
+                      <Text className="text-white text-sm font-black tracking-widest">
+                        {accountNumber}
+                      </Text>
+                      <Text className="text-slate-400 text-[11px]">
+                        {bankName ? `${bankName} • ` : ""}
+                        {accountName}
+                      </Text>
+                    </View>
+                  </View>
 
-              <TouchableOpacity
-                onPress={handleCopyAccount}
-                className="bg-emerald-500 rounded-xl py-3 items-center justify-center shadow-lg"
-                activeOpacity={0.85}
-              >
-                <Text className="text-slate-950 text-xs font-black">
-                  {copied ? "Copied to Clipboard!" : "Copy transfer details"}
+                  <TouchableOpacity
+                    onPress={handleCopyAccount}
+                    className="bg-emerald-500 rounded-xl py-3 items-center justify-center shadow-lg"
+                    activeOpacity={0.85}
+                  >
+                    <Text className="text-slate-950 text-xs font-black">
+                      {copied ? "Copied to Clipboard!" : "Copy transfer details"}
+                    </Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <Text className="text-slate-400 text-xs">
+                  Pay cash or ask {accountName} for transfer details upon
+                  pickup/dropoff.
                 </Text>
-              </TouchableOpacity>
+              )}
             </View>
 
             {/* ROUTE INFO */}
-            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-4">
-              <Text className="text-slate-400 text-[10px] font-bold uppercase mb-3">
-                Your current delivery
+            <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-3">
+              <Text className="text-slate-400 text-[10px] font-bold uppercase mb-2.5">
+                Delivery Route
               </Text>
-              <View className="flex-row items-center mb-3">
+              <View className="flex-row items-center mb-2.5">
                 <View className="w-3 h-3 rounded-full bg-emerald-500 mr-3" />
                 <Text
                   className="text-white text-xs font-bold flex-1"
@@ -707,13 +1081,13 @@ export default function DeliveryTrackingScreen({
               </View>
             </View>
 
-            {/* CANCEL RIDE BUTTON */}
-            {tracking.status !== "delivered" && (
+            {/* CANCEL BUTTON (ONLY BEFORE PICKUP!) */}
+            {canCancel ? (
               <TouchableOpacity
                 onPress={() => {
                   Alert.alert(
                     "Cancel Delivery",
-                    "Are you sure you want to cancel this order?",
+                    "Are you sure you want to cancel before pickup?",
                     [
                       { text: "No", style: "cancel" },
                       {
@@ -728,15 +1102,26 @@ export default function DeliveryTrackingScreen({
                 activeOpacity={0.8}
               >
                 <Text className="text-rose-500 font-bold text-sm">
-                  Cancel the delivery
+                  Cancel delivery (Before Pickup)
                 </Text>
               </TouchableOpacity>
+            ) : (
+              isPickedUpOrBeyond &&
+              tracking.status !== "delivered" && (
+                <View className="bg-slate-900/70 border border-slate-800 rounded-2xl p-3.5 mb-4 flex-row items-center gap-2.5">
+                  <Ionicons name="lock-closed" size={16} color="#10B981" />
+                  <Text className="text-slate-400 text-[11px] flex-1">
+                    Parcel is already with the rider. Cancellation is locked to
+                    protect your delivery.
+                  </Text>
+                </View>
+              )
             )}
           </>
         )}
       </ScrollView>
 
-      {/* 4. CHAT MODAL */}
+      {/* 4. STANDARD POLISHED CHAT MODAL WITH QUICK REPLIES */}
       <Modal
         visible={chatOpen}
         animationType="slide"
@@ -744,28 +1129,48 @@ export default function DeliveryTrackingScreen({
         onRequestClose={() => setChatOpen(false)}
       >
         <View className="flex-1 bg-[#030712CC] justify-end">
+          <TouchableOpacity
+            className="flex-1"
+            activeOpacity={1}
+            onPress={() => setChatOpen(false)}
+          />
           <View
             className="bg-[#090D16] rounded-t-[28px] border-t border-slate-800 overflow-hidden"
             style={{
-              height: keyboardHeight > 0 ? "90%" : "75%",
+              height: keyboardHeight > 0 ? "88%" : "72%",
               marginBottom: keyboardHeight > 0 ? keyboardHeight : 0,
             }}
           >
-            <View className="px-4 py-4 flex-row items-center border-b border-slate-800">
-              <View className="w-9 h-9 rounded-full bg-slate-800 items-center justify-center mr-3">
-                <Ionicons name="chatbubbles" size={18} color="#10B981" />
+            <View className="px-4 py-3.5 flex-row items-center border-b border-slate-800 bg-[#0B111E]">
+              <View className="w-10 h-10 rounded-full bg-slate-800 border border-slate-700 overflow-hidden items-center justify-center mr-3">
+                {tracking.riderAvatar ? (
+                  <Image
+                    source={
+                      typeof tracking.riderAvatar === "string"
+                        ? { uri: tracking.riderAvatar }
+                        : tracking.riderAvatar
+                    }
+                    className="w-full h-full"
+                    resizeMode="cover"
+                  />
+                ) : (
+                  <Ionicons name="person" size={20} color="#10B981" />
+                )}
               </View>
               <View className="flex-1">
                 <Text className="text-white font-bold text-sm">
                   {tracking.riderName || "Assigned Rider"}
                 </Text>
                 <Text className="text-slate-400 text-[10px]">
-                  Order #{tracking.orderId}
+                  Order #{tracking.orderId} •{" "}
+                  {isBicycle
+                    ? "Bicycle"
+                    : tracking.plateNumber || vehicleCategory}
                 </Text>
               </View>
 
               <TouchableOpacity onPress={handleCallRider} className="p-2 mr-1">
-                <Ionicons name="call-outline" size={20} color="#10B981" />
+                <Ionicons name="call" size={20} color="#10B981" />
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -778,31 +1183,71 @@ export default function DeliveryTrackingScreen({
 
             <ScrollView
               ref={chatScrollRef}
-              className="flex-1 p-4"
+              className="flex-1 px-4 py-3"
               contentContainerStyle={{
                 flexGrow: 1,
-                justifyContent: "flex-end",
+                justifyContent: messages.length === 0 ? "center" : "flex-end",
               }}
               onContentSizeChange={() =>
                 chatScrollRef.current?.scrollToEnd({ animated: true })
               }
             >
-              {messages.map((msg) => (
-                <View
-                  key={msg.id}
-                  className={`max-w-[80%] rounded-2xl px-4 py-2.5 mb-2 ${
-                    msg.sender === "customer"
-                      ? "self-end bg-[#E11D48]"
-                      : "self-start bg-slate-800"
-                  }`}
-                >
-                  <Text className="text-white text-xs">{msg.text}</Text>
-                  <Text className="text-slate-300 text-[9px] mt-1 self-end">
-                    {msg.time}
+              {messages.length === 0 ? (
+                <View className="items-center px-6">
+                  <Ionicons
+                    name="chatbubbles-outline"
+                    size={36}
+                    color="#475569"
+                  />
+                  <Text className="text-slate-400 text-xs text-center mt-2">
+                    Send pickup landmarks or gate instructions directly to{" "}
+                    {tracking.riderName || "your rider"}.
                   </Text>
                 </View>
-              ))}
+              ) : (
+                messages.map((msg) => (
+                  <View
+                    key={msg.id}
+                    className={`max-w-[80%] rounded-2xl px-4 py-2.5 mb-2 ${
+                      msg.sender === "customer"
+                        ? "self-end bg-[#E11D48]"
+                        : "self-start bg-slate-800"
+                    }`}
+                  >
+                    <Text className="text-white text-xs leading-4">
+                      {msg.text}
+                    </Text>
+                    {!!msg.time && (
+                      <Text className="text-slate-300/80 text-[9px] mt-1 self-end">
+                        {msg.time}
+                      </Text>
+                    )}
+                  </View>
+                ))
+              )}
             </ScrollView>
+
+            {canChat && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                className="max-h-10 px-3 py-1.5 border-t border-slate-800/70 bg-[#0B111E]"
+                contentContainerStyle={{ gap: 8 }}
+              >
+                {QUICK_REPLIES.map((chip) => (
+                  <TouchableOpacity
+                    key={chip}
+                    onPress={() => sendMessage(chip)}
+                    disabled={sending}
+                    className="bg-slate-800/90 border border-slate-700 px-3 py-1 rounded-full justify-center"
+                  >
+                    <Text className="text-slate-200 text-[11px] font-semibold">
+                      {chip}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            )}
 
             <View
               className="flex-row items-center p-3 border-t border-slate-800 bg-[#0F172A]"
@@ -811,15 +1256,17 @@ export default function DeliveryTrackingScreen({
               <TextInput
                 value={draft}
                 onChangeText={setDraft}
-                placeholder="Be polite while chatting..."
+                placeholder="Message your rider..."
                 placeholderTextColor="#64748B"
+                returnKeyType="send"
+                onSubmitEditing={() => sendMessage()}
                 className="flex-1 bg-slate-800 rounded-xl px-4 py-3 text-white text-xs mr-2"
               />
               <TouchableOpacity
-                onPress={sendMessage}
-                disabled={!draft.trim()}
+                onPress={() => sendMessage()}
+                disabled={!draft.trim() || sending}
                 className={`w-11 h-11 rounded-xl items-center justify-center ${
-                  draft.trim() ? "bg-[#E11D48]" : "bg-slate-800"
+                  draft.trim() && !sending ? "bg-[#E11D48]" : "bg-slate-800"
                 }`}
               >
                 <Ionicons name="send" size={18} color="#FFF" />
@@ -831,530 +1278,3 @@ export default function DeliveryTrackingScreen({
     </View>
   );
 }
-
-
-
-// import React, { useEffect, useMemo, useRef, useState } from "react";
-// import {
-//   Alert,
-//   Image,
-//   Modal,
-//   Platform,
-//   ScrollView,
-//   Text,
-//   TextInput,
-//   TouchableOpacity,
-//   View,
-//   Keyboard,
-//   Clipboard,
-//   Linking,
-// } from "react-native";
-// import Mapbox from "@rnmapbox/maps";
-// import { Ionicons } from "@expo/vector-icons";
-// import { useSafeAreaInsets } from "react-native-safe-area-context";
-// import { useNavigation, useRoute } from "@react-navigation/native";
-// import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-// import type { RouteProp } from "@react-navigation/native";
-// import type { CustomerStackParamList } from "./Navigation/CustomerTabs";
-// import type { RideOption } from "./RideOptionsScreen";
-// import type { Place } from "./RouteSearchScreen";
-
-// const token = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
-// if (token) Mapbox.setAccessToken(token);
-
-// export type DeliveryRoute = { pickup: Place; dropoff: Place };
-// export type DeliveryStatus =
-//   | "searching" | "assigned" | "arriving" | "picked_up"
-//   | "in_transit" | "delivered" | "cancelled";
-// export type RiderPosition = [number, number];
-// export type ChatMessage = {
-//   id: string;
-//   sender: "customer" | "rider";
-//   text: string;
-//   time: string;
-// };
-// export type DeliveryTrackingData = {
-//   orderId: string;
-//   status: DeliveryStatus;
-//   riderName?: string;
-//   riderPhone?: string;
-//   riderRating?: string;
-//   riderTrips?: number;
-//   riderAvatar?: any;
-//   deliveryPin?: string;
-//   etaMins?: number;
-//   distanceKm?: number;
-//   riderCoordinates?: RiderPosition;
-//   updatedAt?: string;
-// };
-
-// type Props = {
-//   route?: DeliveryRoute;
-//   vehicle?: RideOption;
-//   tracking?: DeliveryTrackingData;
-//   onBack?: () => void;
-//   onRefresh?: () => void;
-//   chatMessages?: ChatMessage[];
-//   onSendMessage?: (text: string, orderId: string) => Promise<void>;
-// };
-
-// const validCoords = (v: unknown): v is RiderPosition =>
-//   Array.isArray(v) && v.length === 2 &&
-//   v.every((n) => typeof n === "number" && Number.isFinite(n)) &&
-//   Math.abs(v[0]) <= 180 && Math.abs(v[1]) <= 90;
-
-// export default function DeliveryTrackingScreen({
-//   route: propRoute,
-//   vehicle,
-//   tracking: propTracking,
-//   onBack,
-//   onRefresh,
-//   chatMessages,
-//   onSendMessage,
-// }: Props) {
-//   const insets = useSafeAreaInsets();
-  
-//   // FIXED: Declare navigation hook properly inside the component
-//   const navigation = useNavigation<NativeStackNavigationProp<CustomerStackParamList>>();
-//   const navRoute = useRoute<RouteProp<CustomerStackParamList, "DeliveryTracking">>();
-  
-//   const cameraRef = useRef<Mapbox.Camera>(null);
-//   const chatScrollRef = useRef<ScrollView>(null);
-  
-//   const [chatOpen, setChatOpen] = useState(false);
-//   const [draft, setDraft] = useState("");
-//   const [sending, setSending] = useState(false);
-//   const [localMessages, setLocalMessages] = useState<ChatMessage[]>([]);
-//   const [copied, setCopied] = useState(false);
-//   const [keyboardHeight, setKeyboardHeight] = useState(0);
-//   const [isMinimized, setIsMinimized] = useState(false);
-
-//   const paramOrderId = navRoute.params?.orderId;
-
-//   // SAFE TRACKING FALLBACK
-//   const tracking: DeliveryTrackingData = propTracking || {
-//     orderId: paramOrderId || "CDX-89241",
-//     status: "arriving",
-//     riderName: "Ayoade",
-//     riderPhone: "+2348031234567",
-//     riderRating: "5.0",
-//     riderTrips: 120,
-//     etaMins: 4,
-//     distanceKm: 2.1,
-//     riderCoordinates: [3.3820, 6.5260],
-//   };
-
-//   // SAFE ROUTE FALLBACK
-//   const route = propRoute || {
-//     pickup: {
-//       id: "p1",
-//       name: "Bola Matanmi St",
-//       address: "Bola Matanmi St, Lagos",
-//       coordinates: [3.3792, 6.5244],
-//     },
-//     dropoff: {
-//       id: "d1",
-//       name: "Royal Garden Estate",
-//       address: "Royal Garden Estate, Lekki",
-//       coordinates: [3.3850, 6.5280],
-//     },
-//   };
-
-//   const pickup = route?.pickup?.coordinates;
-//   const dropoff = route?.dropoff?.coordinates;
-//   const hasPickup = validCoords(pickup);
-//   const hasDropoff = validCoords(dropoff);
-//   const hasRider = validCoords(tracking.riderCoordinates);
-//   const assigned = !["searching", "cancelled"].includes(tracking.status) && !!tracking.riderName;
-//   const messages = chatMessages ?? localMessages;
-//   const canChat = assigned && tracking.status !== "delivered";
-
-//   const accountNumber = "8132347170";
-//   const amountToPay = "₦7,600";
-
-//   useEffect(() => {
-//     const showSub = Keyboard.addListener(
-//       Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow",
-//       (e) => setKeyboardHeight(e.endCoordinates.height)
-//     );
-//     const hideSub = Keyboard.addListener(
-//       Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide",
-//       () => setKeyboardHeight(0)
-//     );
-//     return () => {
-//       showSub.remove();
-//       hideSub.remove();
-//     };
-//   }, []);
-
-//   const center = useMemo<RiderPosition>(() => {
-//     if (hasRider) return tracking.riderCoordinates!;
-//     if (hasPickup && hasDropoff) return [(pickup[0] + dropoff[0]) / 2, (pickup[1] + dropoff[1]) / 2];
-//     if (hasPickup) return pickup;
-//     if (hasDropoff) return dropoff;
-//     return [3.3792, 6.5244];
-//   }, [hasRider, hasPickup, hasDropoff, tracking.riderCoordinates, pickup, dropoff]);
-
-//   const handleCopyAccount = () => {
-//     Clipboard.setString(accountNumber);
-//     setCopied(true);
-//     Alert.alert("Copied!", "Account number copied to clipboard.");
-//     setTimeout(() => setCopied(false), 3000);
-//   };
-
-//   const handleCallRider = () => {
-//     const phoneNumber = tracking.riderPhone || "+2348031234567";
-//     Linking.openURL(`tel:${phoneNumber}`).catch(() => {
-//       Alert.alert("Call Failed", "Unable to open dialer on this device.");
-//     });
-//   };
-
-//   const handleBackPress = () => {
-//     if (onBack) {
-//       onBack();
-//       return;
-//     }
-//     Alert.alert(
-//       "Delivery Active",
-//       "What would you like to do?",
-//       [
-//         {
-//           text: "View My Orders",
-//           onPress: () => navigation.navigate("MainTabs", { screen: "Orders" }),
-//         },
-//         {
-//           text: "Book Another Rider",
-//           onPress: () => navigation.navigate("PackageDelivery"),
-//         },
-//         {
-//           text: "Stay on Track",
-//           style: "cancel",
-//         },
-//       ],
-//       { cancelable: true }
-//     );
-//   };
-
-//   const sendMessage = async () => {
-//     const text = draft.trim();
-//     if (!text || sending || !canChat) return;
-//     setSending(true);
-//     try {
-//       if (onSendMessage) {
-//         await onSendMessage(text, tracking.orderId);
-//       } else {
-//         setLocalMessages((prev) => [...prev, {
-//           id: `${Date.now()}-${prev.length}`,
-//           sender: "customer",
-//           text,
-//           time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-//         }]);
-//       }
-//       setDraft("");
-//     } catch {
-//       Alert.alert("Error", "Message could not be sent.");
-//     } finally {
-//       setSending(false);
-//     }
-//   };
-
-//   return (
-//     <View className="flex-1 bg-[#06090F]">
-//       {/* 1. MAPBOX MAP BACKGROUND */}
-//       <View className="absolute inset-0 bg-[#0B101D]">
-//         {token ? (
-//           <Mapbox.MapView style={{ flex: 1 }} styleURL={Mapbox.StyleURL.Dark} scaleBarEnabled={false} logoEnabled={false} attributionEnabled={false}>
-//             <Mapbox.Camera ref={cameraRef} zoomLevel={14.5} centerCoordinate={center} />
-//             {hasPickup && (
-//               <Mapbox.MarkerView id="pickup-marker" coordinate={pickup}>
-//                 <View className="w-8 h-8 rounded-full bg-[#10B981] border-2 border-white items-center justify-center">
-//                   <Ionicons name="radio-button-on" size={14} color="#FFF" />
-//                 </View>
-//               </Mapbox.MarkerView>
-//             )}
-//             {hasDropoff && (
-//               <Mapbox.MarkerView id="dropoff-marker" coordinate={dropoff}>
-//                 <View className="w-8 h-8 rounded-full bg-[#E11D48] border-2 border-white items-center justify-center">
-//                   <Ionicons name="location" size={16} color="#FFF" />
-//                 </View>
-//               </Mapbox.MarkerView>
-//             )}
-//             {hasRider && (
-//               <Mapbox.MarkerView id="rider-marker" coordinate={tracking.riderCoordinates!}>
-//                 <View className="w-10 h-10 rounded-full bg-[#090D16] border-2 border-[#E11D48] items-center justify-center shadow-xl">
-//                   <Ionicons name="bicycle" size={20} color="#E11D48" />
-//                 </View>
-//               </Mapbox.MarkerView>
-//             )}
-//           </Mapbox.MapView>
-//         ) : (
-//           <View className="flex-1 items-center justify-center">
-//             <Text className="text-slate-500 text-xs">Mapbox Token Missing</Text>
-//           </View>
-//         )}
-//       </View>
-
-//       {/* 2. FLOATING TOP STATUS CARD */}
-//       <View 
-//         className="absolute left-4 right-4 z-10 bg-slate-950/90 border border-slate-800 px-4 py-3 rounded-2xl flex-row items-center justify-between shadow-2xl backdrop-blur-md"
-//         style={{ top: insets.top + 10 }}
-//       >
-//         <TouchableOpacity 
-//           onPress={handleBackPress}
-//           className="w-9 h-9 rounded-full bg-slate-900 items-center justify-center border border-slate-800"
-//           activeOpacity={0.8}
-//         >
-//           <Ionicons name="arrow-back" size={18} color="#FFFFFF" />
-//         </TouchableOpacity>
-
-//         <View className="flex-1 mx-3">
-//           <Text className="text-white text-xs font-bold" numberOfLines={1}>
-//             Rider arriving in ~{tracking.etaMins || 4} min
-//           </Text>
-//           <Text className="text-slate-400 text-[10px]">
-//             {vehicle?.name || "Motorbike"} • Order #{tracking.orderId}
-//           </Text>
-//         </View>
-
-//         <TouchableOpacity 
-//           onPress={onRefresh} 
-//           className="w-9 h-9 rounded-full bg-slate-900 items-center justify-center border border-slate-800"
-//           activeOpacity={0.8}
-//         >
-//           <Ionicons name="refresh" size={16} color="#FFFFFF" />
-//         </TouchableOpacity>
-//       </View>
-
-//       {/* 3. BOTTOM TRACKING SHEET */}
-//       <ScrollView
-//         className={`absolute bottom-0 left-0 right-0 bg-[#090D16] rounded-t-[32px] border-t border-slate-800 px-5 pt-2 z-10 ${
-//           isMinimized ? "max-h-[110px]" : "max-h-[72%]"
-//         }`}
-//         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom + 20, 30) }}
-//         showsVerticalScrollIndicator={false}
-//       >
-//         {/* DRAG / MINIMIZE HANDLE BAR */}
-//         <TouchableOpacity 
-//           onPress={() => setIsMinimized(!isMinimized)} 
-//           className="items-center py-2 mb-1"
-//           activeOpacity={0.8}
-//         >
-//           <View className="w-12 h-1.5 rounded-full bg-slate-600 mb-1.5" />
-//           <View className="flex-row items-center gap-1">
-//             <Text className="text-[#94A3B8] text-[10px] font-bold uppercase">
-//               {isMinimized ? "Tap to expand details" : "Tap to minimize for map"}
-//             </Text>
-//             <Ionicons 
-//               name={isMinimized ? "chevron-up" : "chevron-down"} 
-//               size={14} 
-//               color="#94A3B8" 
-//             />
-//           </View>
-//         </TouchableOpacity>
-
-//         {!isMinimized && (
-//           <>
-//             {/* STATUS HEADER BANNER */}
-//             <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3.5 mb-4 flex-row items-center gap-3">
-//               <View className="w-9 h-9 rounded-xl bg-[#E11D48]/10 items-center justify-center">
-//                 <Ionicons name="swap-horizontal" size={18} color="#E11D48" />
-//               </View>
-//               <Text className="text-white text-xs font-bold flex-1">
-//                 Driver is finishing the previous ride, then heading to you
-//               </Text>
-//             </View>
-
-//             {/* RIDER & QUICK ACTIONS ROW */}
-//             <View className="flex-row items-center justify-between mb-5">
-//               <View className="items-center">
-//                 <View className="w-14 h-14 rounded-full bg-slate-800 border-2 border-[#E11D48] overflow-hidden items-center justify-center relative">
-//                   {tracking.riderAvatar ? (
-//                     <Image source={tracking.riderAvatar} className="w-full h-full" />
-//                   ) : (
-//                     <Ionicons name="person" size={28} color="#94A3B8" />
-//                   )}
-//                   <View className="absolute bottom-0 right-0 bg-amber-500 px-1 rounded-full flex-row items-center">
-//                     <Text className="text-black text-[9px] font-black">★ {tracking.riderRating || "5.0"}</Text>
-//                   </View>
-//                 </View>
-//                 <Text className="text-white text-xs font-bold mt-1">
-//                   {tracking.riderName || "Ayoade"}
-//                 </Text>
-//               </View>
-
-//               {/* ACTION BUTTONS */}
-//               <View className="flex-row items-center gap-4">
-//                 <TouchableOpacity 
-//                   onPress={handleCallRider}
-//                   className="items-center"
-//                 >
-//                   <View className="w-12 h-12 rounded-full bg-emerald-500 items-center justify-center shadow-lg">
-//                     <Ionicons name="call" size={20} color="#FFFFFF" />
-//                   </View>
-//                   <Text className="text-slate-300 text-[10px] font-bold mt-1">Call driver</Text>
-//                 </TouchableOpacity>
-
-//                 <TouchableOpacity 
-//                   onPress={() => setChatOpen(true)}
-//                   className="items-center"
-//                 >
-//                   <View className="w-12 h-12 rounded-full bg-sky-500 items-center justify-center shadow-lg">
-//                     <Ionicons name="chatbubble-ellipses" size={20} color="#FFFFFF" />
-//                   </View>
-//                   <Text className="text-slate-300 text-[10px] font-bold mt-1">Chat</Text>
-//                 </TouchableOpacity>
-
-//                 <TouchableOpacity 
-//                   onPress={() => Alert.alert("Emergency Safety", "Dialing emergency services (112)...")}
-//                   className="items-center"
-//                 >
-//                   <View className="w-12 h-12 rounded-full bg-rose-600 items-center justify-center shadow-lg">
-//                     <Ionicons name="shield-checkmark" size={20} color="#FFFFFF" />
-//                   </View>
-//                   <Text className="text-slate-300 text-[10px] font-bold mt-1">Safety</Text>
-//                 </TouchableOpacity>
-//               </View>
-//             </View>
-
-//             {/* PICKUP NOTES CARD - FIXED ICON NAME HERE */}
-//             <TouchableOpacity 
-//               className="bg-[#111B2A] border border-slate-800 rounded-2xl p-3.5 mb-4 flex-row items-center justify-between"
-//               activeOpacity={0.8}
-//             >
-//               <View className="flex-row items-center gap-3">
-//                 <Ionicons name="chatbox-ellipses-outline" size={18} color="#94A3B8" />
-//                 <Text className="text-slate-300 text-xs font-bold">
-//                   Any pickup notes for driver?
-//                 </Text>
-//               </View>
-//               <Ionicons name="chevron-forward" size={16} color="#64748B" />
-//             </TouchableOpacity>
-
-//             {/* PAY TO DRIVER / BANK TRANSFER CARD */}
-//             <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-4">
-//               <Text className="text-white text-base font-extrabold mb-3">
-//                 Pay to driver {amountToPay}
-//               </Text>
-
-//               <View className="flex-row items-center gap-3 mb-4">
-//                 <View className="w-9 h-9 rounded-xl bg-slate-900 border border-slate-800 items-center justify-center">
-//                   <Ionicons name="wallet-outline" size={18} color="#10B981" />
-//                 </View>
-//                 <View>
-//                   <Text className="text-white text-sm font-black tracking-widest">
-//                     {accountNumber}
-//                   </Text>
-//                   <Text className="text-slate-400 text-[10px]">Bank Transfer</Text>
-//                 </View>
-//               </View>
-
-//               <TouchableOpacity
-//                 onPress={handleCopyAccount}
-//                 className="bg-emerald-500 rounded-xl py-3 items-center justify-center shadow-lg"
-//                 activeOpacity={0.85}
-//               >
-//                 <Text className="text-slate-950 text-xs font-black">
-//                   {copied ? "Copied to Clipboard!" : "Copy transfer details"}
-//                 </Text>
-//               </TouchableOpacity>
-//             </View>
-
-//             {/* ROUTE INFO */}
-//             <View className="bg-[#111B2A] border border-slate-800 rounded-2xl p-4 mb-4">
-//               <Text className="text-slate-400 text-[10px] font-bold uppercase mb-3">Your current ride</Text>
-//               <View className="flex-row items-center mb-3">
-//                 <View className="w-3 h-3 rounded-full bg-emerald-500 mr-3" />
-//                 <Text className="text-white text-xs font-bold flex-1" numberOfLines={1}>
-//                   {route?.pickup?.name || "Bola Matanmi St"}
-//                 </Text>
-//               </View>
-//               <View className="flex-row items-center">
-//                 <View className="w-3 h-3 rounded-full bg-[#E11D48] mr-3" />
-//                 <Text className="text-white text-xs font-bold flex-1" numberOfLines={1}>
-//                   {route?.dropoff?.name || "Royal Garden Estate"}
-//                 </Text>
-//               </View>
-//             </View>
-
-//             {/* CANCEL RIDE BUTTON */}
-//             <TouchableOpacity
-//               onPress={() => {
-//                 Alert.alert("Cancel Delivery", "Are you sure you want to cancel this order?", [
-//                   { text: "No", style: "cancel" },
-//                   { text: "Yes, Cancel", style: "destructive", onPress: handleBackPress }
-//                 ]);
-//               }}
-//               className="bg-slate-900 border border-slate-800 rounded-2xl py-4 items-center justify-center mb-4"
-//               activeOpacity={0.8}
-//             >
-//               <Text className="text-rose-500 font-bold text-sm">
-//                 Cancel the delivery
-//               </Text>
-//             </TouchableOpacity>
-//           </>
-//         )}
-//       </ScrollView>
-
-//       {/* 4. CHAT MODAL */}
-//       <Modal visible={chatOpen} animationType="slide" transparent onRequestClose={() => setChatOpen(false)}>
-//         <View className="flex-1 bg-[#030712CC] justify-end">
-//           <View 
-//             className="bg-[#090D16] rounded-t-[28px] border-t border-slate-800 overflow-hidden" 
-//             style={{ 
-//               height: keyboardHeight > 0 ? "90%" : "75%",
-//               marginBottom: keyboardHeight > 0 ? keyboardHeight : 0,
-//             }}
-//           >
-//             <View className="px-4 py-4 flex-row items-center border-b border-slate-800">
-//               <View className="w-9 h-9 rounded-full bg-slate-800 items-center justify-center mr-3">
-//                 <Ionicons name="chatbubbles" size={18} color="#10B981" />
-//               </View>
-//               <View className="flex-1">
-//                 <Text className="text-white font-bold text-sm">{tracking.riderName || "Ayoade"}</Text>
-//                 <Text className="text-slate-400 text-[10px]">Order #{tracking.orderId}</Text>
-//               </View>
-
-//               <TouchableOpacity onPress={handleCallRider} className="p-2 mr-1">
-//                 <Ionicons name="call-outline" size={20} color="#10B981" />
-//               </TouchableOpacity>
-              
-//               <TouchableOpacity onPress={() => setChatOpen(false)} className="p-2">
-//                 <Ionicons name="close" size={22} color="#FFF" />
-//               </TouchableOpacity>
-//             </View>
-
-//             <ScrollView 
-//               ref={chatScrollRef} 
-//               className="flex-1 p-4" 
-//               contentContainerStyle={{ flexGrow: 1, justifyContent: "flex-end" }}
-//               onContentSizeChange={() => chatScrollRef.current?.scrollToEnd({ animated: true })}
-//             >
-//               {messages.map((msg) => (
-//                 <View key={msg.id} className={`max-w-[80%] rounded-2xl px-4 py-2.5 mb-2 ${msg.sender === "customer" ? "self-end bg-[#E11D48]" : "self-start bg-slate-800"}`}>
-//                   <Text className="text-white text-xs">{msg.text}</Text>
-//                   <Text className="text-slate-300 text-[9px] mt-1 self-end">{msg.time}</Text>
-//                 </View>
-//               ))}
-//             </ScrollView>
-
-//             <View 
-//               className="flex-row items-center p-3 border-t border-slate-800 bg-[#0F172A]"
-//               style={{ paddingBottom: Math.max(insets.bottom, 12) }}
-//             >
-//               <TextInput
-//                 value={draft}
-//                 onChangeText={setDraft}
-//                 placeholder="Be polite while chatting..."
-//                 placeholderTextColor="#64748B"
-//                 className="flex-1 bg-slate-800 rounded-xl px-4 py-3 text-white text-xs mr-2"
-//               />
-//               <TouchableOpacity onPress={sendMessage} disabled={!draft.trim()} className={`w-11 h-11 rounded-xl items-center justify-center ${draft.trim() ? "bg-[#E11D48]" : "bg-slate-800"}`}>
-//                 <Ionicons name="send" size={18} color="#FFF" />
-//               </TouchableOpacity>
-//             </View>
-//           </View>
-//         </View>
-//       </Modal>
-//     </View>
-//   );
-// }
