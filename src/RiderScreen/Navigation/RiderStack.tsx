@@ -7,6 +7,8 @@ export type RiderStackParamList = {
   RiderTabsMain: undefined;
   ActiveOrderTracker: {
     order?: any;
+    orderId?: string | number;
+    raw?: any;
   };
 };
 
@@ -22,8 +24,9 @@ export default function RiderStack({
   onLogout,
 }: RiderStackProps) {
   const renderRiderTabs = useCallback(
-    () => (
+    ({ navigation }: any) => (
       <RiderTabs
+        navigation={navigation}
         onSwitchToCustomer={onSwitchToCustomer}
         onLogout={onLogout}
       />

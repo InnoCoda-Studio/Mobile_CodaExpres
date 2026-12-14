@@ -13,6 +13,7 @@ import {
   Keyboard,
   Clipboard,
   Linking,
+   ActivityIndicator,
 } from "react-native";
 import Mapbox from "@rnmapbox/maps";
 import { Ionicons } from "@expo/vector-icons";
@@ -51,6 +52,7 @@ export type ChatMessage = {
   sender: "customer" | "rider";
   text: string;
   time: string;
+  isRead?: boolean;
 };
 export type DeliveryTrackingData = {
   orderId: string;
@@ -135,6 +137,27 @@ const QUICK_REPLIES = [
   "Handle parcel with care",
 ];
 
+function MessageTicks({ isRead }: { isRead: boolean }) {
+  if (isRead) {
+    return (
+      <Ionicons
+        name="checkmark-done"
+        size={13}
+        color="#34D399"
+        style={{ marginLeft: 4 }}
+      />
+    );
+  }
+  return (
+    <Ionicons
+      name="checkmark"
+      size={12}
+      color="#E2E8F0"
+      style={{ marginLeft: 4 }}
+    />
+  );
+}
+
 export default function DeliveryTrackingScreen({
   route: propRoute,
   vehicle,
@@ -147,9 +170,8 @@ export default function DeliveryTrackingScreen({
   const insets = useSafeAreaInsets();
   const navigation =
     useNavigation<NativeStackNavigationProp<CustomerStackParamList>>();
-  const navRoute =
-    useRoute<RouteProp<CustomerStackParamList, "DeliveryTracking">>();
-
+  const navRoute = useRoute<RouteProp<CustomerStackParamList, "DeliveryTracking">>();
+  const [draftHeight, setDraftHeight] = useState(44);
   const cameraRef = useRef<Mapbox.Camera>(null);
   const chatScrollRef = useRef<ScrollView>(null);
   const currentUserIdRef = useRef<number | null>(null);
@@ -163,6 +185,7 @@ export default function DeliveryTrackingScreen({
   const [isMinimized, setIsMinimized] = useState(false);
   const [routeLineCoords, setRouteLineCoords] = useState<RiderPosition[]>([]);
   const [followRider, setFollowRider] = useState(true);
+  const sendingMessageRef = useRef(false);
 
   const params = (navRoute.params || {}) as Record<string, any>;
   const paramOrderId = params.orderId;
@@ -321,6 +344,7 @@ export default function DeliveryTrackingScreen({
                 minute: "2-digit",
               })
             : "",
+          isRead: Boolean(m.is_read ?? m.read ?? m.seen),
         };
       });
       setLocalMessages(mapped);
@@ -379,6 +403,7 @@ export default function DeliveryTrackingScreen({
   const hasPickup = validCoords(pickup);
   const hasDropoff = validCoords(dropoff);
   const hasRider = validCoords(tracking.riderCoordinates);
+  
 
   const vehicleCategory = normalizeVehicleCategory(
     tracking.vehicleType || vehicle?.id
@@ -392,8 +417,7 @@ export default function DeliveryTrackingScreen({
     "arrived_dropoff",
     "delivered",
   ].includes(tracking.status);
-  const canCancel =
-    !isPickedUpOrBeyond && tracking.status !== "cancelled";
+  const canCancel = !isPickedUpOrBeyond && tracking.status !== "cancelled";
 
   const assigned =
     !["searching", "cancelled"].includes(tracking.status) &&
@@ -584,26 +608,46 @@ export default function DeliveryTrackingScreen({
     }
   };
 
-  const sendMessage = async (overrideText?: string) => {
-    const text = (overrideText ?? draft).trim();
-    if (!text || sending || !canChat) return;
-    setSending(true);
-    try {
-      if (onSendMessage) {
-        await onSendMessage(text, tracking.orderId);
-      } else {
-        await api.post(`/orders/${tracking.orderId}/messages/`, {
-          message_text: text,
-        });
-        await fetchChatMessages();
-      }
-      if (!overrideText) setDraft("");
-    } catch {
-      Alert.alert("Error", "Message could not be sent.");
-    } finally {
-      setSending(false);
+const sendMessage = async (overrideText?: string) => {
+  const text = (overrideText ?? draft).trim();
+
+  if (
+    !text ||
+    sendingMessageRef.current ||
+    !canChat
+  ) {
+    return;
+  }
+
+  sendingMessageRef.current = true;
+  setSending(true);
+
+  try {
+    if (onSendMessage) {
+      await onSendMessage(text, tracking.orderId);
+    } else {
+      await api.post(`/orders/${tracking.orderId}/messages/`, {
+        message_text: text,
+      });
+
+      await fetchChatMessages();
     }
-  };
+
+    if (!overrideText) {
+      setDraft("");
+      setDraftHeight(44);
+    }
+
+  } catch (error) {
+    Alert.alert(
+      "Message not sent",
+      "We couldn't send your message. Please check your connection and try again."
+    );
+  } finally {
+    sendingMessageRef.current = false;
+    setSending(false);
+  }
+};
 
   const getStatusBannerText = () => {
     switch (tracking.status) {
@@ -920,7 +964,6 @@ export default function DeliveryTrackingScreen({
                 </View>
               </View>
 
-              {/* ACTION BUTTONS: CALL, CHAT, SHARE PIN, SAFETY */}
               <View className="flex-row items-center justify-around pt-4 mt-4 border-t border-slate-800/80">
                 <TouchableOpacity
                   onPress={handleCallRider}
@@ -1121,160 +1164,321 @@ export default function DeliveryTrackingScreen({
         )}
       </ScrollView>
 
-      {/* 4. STANDARD POLISHED CHAT MODAL WITH QUICK REPLIES */}
-      <Modal
-        visible={chatOpen}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setChatOpen(false)}
+   
+
+{/* FRIENDLY CUSTOMER-TO-RIDER CHAT */}
+<Modal
+  visible={chatOpen}
+  animationType="slide"
+  transparent
+  statusBarTranslucent
+  onRequestClose={() => {
+    Keyboard.dismiss();
+    setChatOpen(false);
+  }}
+>
+  <View className="flex-1 justify-end bg-black/75">
+    <TouchableOpacity
+      className="flex-1"
+      activeOpacity={1}
+      onPress={() => {
+        Keyboard.dismiss();
+        setChatOpen(false);
+      }}
+    />
+
+    <View
+      className="overflow-hidden rounded-t-[30px] border-t border-slate-700 bg-[#090D16]"
+      style={{
+        height: keyboardHeight > 0 ? "88%" : "72%",
+        marginBottom: keyboardHeight,
+        paddingBottom: keyboardHeight - 170
+      }}
+    >
+      {/* CHAT HEADER */}
+      <View className="flex-row items-center border-b border-slate-800 bg-[#111B2A] px-4 py-4">
+        <View className="mr-3 h-12 w-12 items-center justify-center overflow-hidden rounded-full border-2 border-emerald-500 bg-slate-800">
+          {tracking.riderAvatar ? (
+            <Image
+              source={
+                typeof tracking.riderAvatar === "string"
+                  ? { uri: tracking.riderAvatar }
+                  : tracking.riderAvatar
+              }
+              className="h-full w-full"
+              resizeMode="cover"
+            />
+          ) : (
+            <Ionicons name="person" size={22} color="#10B981" />
+          )}
+        </View>
+
+        <View className="flex-1">
+          <Text className="text-base font-black text-white">
+            {tracking.riderName || "Your Rider"}
+          </Text>
+
+          <View className="mt-1 flex-row items-center">
+            <View className="mr-1.5 h-2 w-2 rounded-full bg-emerald-400" />
+            <Text className="text-[10px] font-medium text-slate-400">
+              Your CodaExpress delivery chat
+            </Text>
+          </View>
+        </View>
+
+        <TouchableOpacity
+          onPress={handleCallRider}
+          className="mr-2 h-10 w-10 items-center justify-center rounded-full bg-emerald-500/10"
+        >
+          <Ionicons name="call-outline" size={19} color="#10B981" />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={() => {
+            Keyboard.dismiss();
+            setChatOpen(false);
+          }}
+          className="h-9 w-9 items-center justify-center rounded-full bg-slate-800"
+        >
+          <Ionicons name="close" size={20} color="#FFFFFF" />
+        </TouchableOpacity>
+      </View>
+
+      {/* ORDER CONTEXT */}
+      <View className="flex-row items-center justify-between border-b border-slate-800/70 bg-[#0B111E] px-4 py-2.5">
+        <View className="flex-row items-center">
+          <Ionicons name="cube-outline" size={14} color="#38BDF8" />
+          <Text className="ml-2 text-[10px] font-bold text-slate-300">
+            Order #{tracking.orderId}
+          </Text>
+        </View>
+
+        <Text className="text-[10px] font-semibold text-slate-400">
+          {isBicycle
+            ? "Bicycle delivery"
+            : tracking.vehicleModel || vehicleCategory}
+        </Text>
+      </View>
+
+      {/* CHAT MESSAGES */}
+      <ScrollView
+        ref={chatScrollRef}
+        className="flex-1 px-4 py-4"
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{
+          flexGrow: 1,
+          justifyContent: messages.length === 0 ? "center" : "flex-end",
+          paddingBottom: 12,
+        }}
+        onContentSizeChange={() =>
+          chatScrollRef.current?.scrollToEnd({ animated: true })
+        }
       >
-        <View className="flex-1 bg-[#030712CC] justify-end">
-          <TouchableOpacity
-            className="flex-1"
-            activeOpacity={1}
-            onPress={() => setChatOpen(false)}
-          />
-          <View
-            className="bg-[#090D16] rounded-t-[28px] border-t border-slate-800 overflow-hidden"
-            style={{
-              height: keyboardHeight > 0 ? "88%" : "72%",
-              marginBottom: keyboardHeight > 0 ? keyboardHeight : 0,
-            }}
-          >
-            <View className="px-4 py-3.5 flex-row items-center border-b border-slate-800 bg-[#0B111E]">
-              <View className="w-10 h-10 rounded-full bg-slate-800 border border-slate-700 overflow-hidden items-center justify-center mr-3">
-                {tracking.riderAvatar ? (
-                  <Image
-                    source={
-                      typeof tracking.riderAvatar === "string"
-                        ? { uri: tracking.riderAvatar }
-                        : tracking.riderAvatar
-                    }
-                    className="w-full h-full"
-                    resizeMode="cover"
-                  />
-                ) : (
-                  <Ionicons name="person" size={20} color="#10B981" />
-                )}
-              </View>
-              <View className="flex-1">
-                <Text className="text-white font-bold text-sm">
-                  {tracking.riderName || "Assigned Rider"}
-                </Text>
-                <Text className="text-slate-400 text-[10px]">
-                  Order #{tracking.orderId} •{" "}
-                  {isBicycle
-                    ? "Bicycle"
-                    : tracking.plateNumber || vehicleCategory}
-                </Text>
-              </View>
-
-              <TouchableOpacity onPress={handleCallRider} className="p-2 mr-1">
-                <Ionicons name="call" size={20} color="#10B981" />
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                onPress={() => setChatOpen(false)}
-                className="p-2"
-              >
-                <Ionicons name="close" size={22} color="#FFF" />
-              </TouchableOpacity>
+        {messages.length === 0 ? (
+          <View className="items-center px-5 py-8">
+            <View className="mb-4 h-16 w-16 items-center justify-center rounded-full bg-emerald-500/10">
+              <Ionicons
+                name="chatbubbles"
+                size={30}
+                color="#10B981"
+              />
             </View>
 
-            <ScrollView
-              ref={chatScrollRef}
-              className="flex-1 px-4 py-3"
-              contentContainerStyle={{
-                flexGrow: 1,
-                justifyContent: messages.length === 0 ? "center" : "flex-end",
-              }}
-              onContentSizeChange={() =>
-                chatScrollRef.current?.scrollToEnd({ animated: true })
-              }
-            >
-              {messages.length === 0 ? (
-                <View className="items-center px-6">
-                  <Ionicons
-                    name="chatbubbles-outline"
-                    size={36}
-                    color="#475569"
-                  />
-                  <Text className="text-slate-400 text-xs text-center mt-2">
-                    Send pickup landmarks or gate instructions directly to{" "}
-                    {tracking.riderName || "your rider"}.
+            <Text className="mb-2 text-center text-base font-black text-white">
+              Say hello! 👋
+            </Text>
+
+            <Text className="max-w-[260px] text-center text-xs leading-5 text-slate-400">
+              You're chatting directly with your delivery rider.
+              Ask questions, share directions, give instructions or
+              let them know where to find you.
+            </Text>
+
+            <View className="mt-5 flex-row items-center rounded-full border border-slate-700 bg-[#111B2A] px-3 py-2">
+              <Ionicons
+                name="shield-checkmark-outline"
+                size={13}
+                color="#10B981"
+              />
+              <Text className="ml-2 text-[9px] font-semibold text-slate-400">
+                Keep your conversation delivery-related
+              </Text>
+            </View>
+          </View>
+        ) : (
+          messages.map((msg) => {
+            const isMine = msg.sender === "customer";
+
+            return (
+              <View
+                key={msg.id}
+                className={`mb-3 max-w-[85%] ${
+                  isMine ? "self-end" : "self-start"
+                }`}
+              >
+                <Text
+                  className={`mb-1 text-[9px] font-bold text-slate-500 ${
+                    isMine ? "text-right" : "text-left"
+                  }`}
+                >
+                  {isMine ? "You" : tracking.riderName || "Your Rider"}
+                </Text>
+
+                <View
+                  className={`rounded-2xl px-4 py-3 ${
+                    isMine
+                      ? "rounded-br-md bg-[#E11D48]"
+                      : "rounded-bl-md border border-slate-700 bg-[#172235]"
+                  }`}
+                >
+                  <Text className="text-xs leading-5 text-white">
+                    {msg.text}
                   </Text>
-                </View>
-              ) : (
-                messages.map((msg) => (
-                  <View
-                    key={msg.id}
-                    className={`max-w-[80%] rounded-2xl px-4 py-2.5 mb-2 ${
-                      msg.sender === "customer"
-                        ? "self-end bg-[#E11D48]"
-                        : "self-start bg-slate-800"
-                    }`}
-                  >
-                    <Text className="text-white text-xs leading-4">
-                      {msg.text}
-                    </Text>
+
+                  <View className="mt-1.5 flex-row items-center justify-end">
                     {!!msg.time && (
-                      <Text className="text-slate-300/80 text-[9px] mt-1 self-end">
+                      <Text className="text-[9px] text-slate-200/70">
                         {msg.time}
                       </Text>
                     )}
+
+                    {isMine && (
+                      <MessageTicks isRead={Boolean(msg.isRead)} />
+                    )}
                   </View>
-                ))
-              )}
-            </ScrollView>
+                </View>
+              </View>
+            );
+          })
+        )}
+      </ScrollView>
 
-            {canChat && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                className="max-h-10 px-3 py-1.5 border-t border-slate-800/70 bg-[#0B111E]"
-                contentContainerStyle={{ gap: 8 }}
-              >
-                {QUICK_REPLIES.map((chip) => (
-                  <TouchableOpacity
-                    key={chip}
-                    onPress={() => sendMessage(chip)}
-                    disabled={sending}
-                    className="bg-slate-800/90 border border-slate-700 px-3 py-1 rounded-full justify-center"
-                  >
-                    <Text className="text-slate-200 text-[11px] font-semibold">
-                      {chip}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </ScrollView>
-            )}
+      {/* FRIENDLY QUICK REPLIES */}
+      {canChat && (
+        <View className="border-t border-slate-800/70 bg-[#0B111E] py-2">
+          <Text className="mb-2 px-4 text-[9px] font-bold uppercase tracking-wider text-slate-500">
+            Quick messages
+          </Text>
 
-            <View
-              className="flex-row items-center p-3 border-t border-slate-800 bg-[#0F172A]"
-              style={{ paddingBottom: Math.max(insets.bottom, 12) }}
-            >
-              <TextInput
-                value={draft}
-                onChangeText={setDraft}
-                placeholder="Message your rider..."
-                placeholderTextColor="#64748B"
-                returnKeyType="send"
-                onSubmitEditing={() => sendMessage()}
-                className="flex-1 bg-slate-800 rounded-xl px-4 py-3 text-white text-xs mr-2"
-              />
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{
+              paddingHorizontal: 12,
+              gap: 8,
+            }}
+          >
+            {[
+              "Hello! 👋",
+              "I'm at the gate",
+              "Please call me",
+              "How far are you?",
+              "I'm waiting outside",
+              "Thank you!",
+            ].map((chip) => (
               <TouchableOpacity
-                onPress={() => sendMessage()}
-                disabled={!draft.trim() || sending}
-                className={`w-11 h-11 rounded-xl items-center justify-center ${
-                  draft.trim() && !sending ? "bg-[#E11D48]" : "bg-slate-800"
-                }`}
+                key={chip}
+                onPress={() => sendMessage(chip)}
+                disabled={sending}
+                className="rounded-full border border-slate-700 bg-[#172235] px-3.5 py-2"
               >
-                <Ionicons name="send" size={18} color="#FFF" />
+                <Text className="text-[10px] font-semibold text-slate-200">
+                  {chip}
+                </Text>
               </TouchableOpacity>
-            </View>
-          </View>
+            ))}
+          </ScrollView>
         </View>
-      </Modal>
+      )}
+
+      {/* MESSAGE COMPOSER */}
+      <View
+        className="flex-row items-end border-t border-slate-800 bg-[#111B2A] px-3 pt-3"
+        style={{
+          paddingBottom:
+            keyboardHeight > 0 ? 12 : Math.max(insets.bottom, 14),
+        }}
+      >
+        <View className="mr-2 flex-1">
+          <TextInput
+            value={draft}
+            onChangeText={(value) => {
+              setDraft(value);
+              if (!value) setDraftHeight(44);
+            }}
+            onFocus={() => {
+              setTimeout(() => {
+                chatScrollRef.current?.scrollToEnd({
+                  animated: true,
+                });
+              }, 200);
+            }}
+            onContentSizeChange={(event) => {
+              setDraftHeight(
+                Math.min(
+                  110,
+                  Math.max(
+                    44,
+                    event.nativeEvent.contentSize.height + 8
+                  )
+                )
+              );
+            }}
+            placeholder={
+              canChat
+                ? "Write a message..."
+                : "Chat is unavailable for this order"
+            }
+            placeholderTextColor="#64748B"
+            multiline
+            maxLength={1000}
+            editable={canChat && !sending}
+            scrollEnabled={draftHeight >= 110}
+            textAlignVertical="top"
+            style={{
+              height: draftHeight,
+              maxHeight: 110,
+              minHeight: 44,
+              color: "#FFFFFF",
+              paddingTop: 12,
+              paddingBottom: 10,
+            }}
+            className="rounded-2xl border border-slate-700 bg-[#090D16] px-4 text-xs"
+          />
+
+          {draft.length > 800 && (
+            <Text className="mt-1 text-right text-[9px] text-slate-500">
+              {draft.length}/1000
+            </Text>
+          )}
+        </View>
+
+        <TouchableOpacity
+          onPress={() => sendMessage()}
+          disabled={!draft.trim() || sending || !canChat}
+          className={`mb-0.5 h-11 w-11 items-center justify-center rounded-2xl ${
+            draft.trim() && !sending && canChat
+              ? "bg-[#E11D48]"
+              : "bg-slate-700"
+          }`}
+        >
+          {sending ? (
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          ) : (
+            <Ionicons
+              name="send"
+              size={18}
+              color="#FFFFFF"
+            />
+          )}
+        </TouchableOpacity>
+      </View>
+    </View>
+  </View>
+</Modal>
+
     </View>
   );
 }

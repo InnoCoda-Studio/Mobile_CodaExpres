@@ -9,6 +9,7 @@ import {
   Animated,
   Easing,
   AppState,
+  ActivityIndicator,
 } from "react-native";
 import Mapbox from "@rnmapbox/maps";
 import * as Location from "expo-location";
@@ -37,6 +38,8 @@ export interface IncomingDispatchOrder {
   customerName: string;
   customerPhone: string;
   packageType: string;
+  vehicleType?: string;
+  status?: string;
   raw?: any;
 }
 
@@ -46,10 +49,13 @@ type Props = {
   minimumFloat?: number;
   isFrozen?: boolean;
   currencySymbol?: string;
+  riderVehicleType?: "BICYCLE" | "MOTORCYCLE" | "CAR";
+  profileVehicleType?: "BICYCLE" | "MOTORCYCLE" | "CAR";
   stats?: RiderStatsSummary;
   onTopUp?: () => void;
   onNavigateTab?: (tab: string) => void;
   onSimulateIncomingOrder?: (order?: IncomingDispatchOrder) => void;
+  onOpenActiveOrder?: (order: IncomingDispatchOrder) => void;
 };
 
 type RouteOverlayState = {
@@ -60,6 +66,33 @@ type RouteOverlayState = {
   pickupDistanceText: string;
   dropoffDistanceText: string;
 };
+
+const ACTIVE_ORDER_STATUSES = new Set([
+  "ACCEPTED",
+  "ASSIGNED",
+  "ARRIVED",
+  "ARRIVED_PICKUP",
+  "PICKED_UP",
+  "IN_TRANSIT",
+  "ARRIVED_DROPOFF",
+]);
+
+function normalizeVehicle(rawVehicle: unknown): "BICYCLE" | "MOTORCYCLE" | "CAR" {
+  const v = String(rawVehicle || "").trim().toUpperCase();
+  if (
+    v === "BICYCLE" ||
+    v === "BIKE" ||
+    v === "CYCLE" ||
+    v === "E_BIKE" ||
+    v === "E-BIKE"
+  ) {
+    return "BICYCLE";
+  }
+  if (v === "CAR" || v === "VEHICLE" || v === "VAN") {
+    return "CAR";
+  }
+  return "MOTORCYCLE";
+}
 
 function parseNumeric(val: unknown, fallback = 0): number {
   if (typeof val === "number") return Number.isFinite(val) ? val : fallback;
@@ -75,6 +108,28 @@ function formatNairaAmount(raw: unknown, symbol = "₦"): string {
   return `${symbol}${num.toLocaleString("en-NG", {
     maximumFractionDigits: 0,
   })}`;
+}
+
+function computeFairRiderPayout(
+  distanceKm: number,
+  vehicleType: string
+): number {
+  const km = Math.max(1, distanceKm || 1);
+  const v = normalizeVehicle(vehicleType);
+  const base = v === "CAR" ? 1500 : v === "BICYCLE" ? 500 : 800;
+  const perKm = v === "CAR" ? 420 : v === "BICYCLE" ? 180 : 260;
+  const riderShare = 0.85;
+  const gross = base + km * perKm;
+  return Math.round((gross * riderShare) / 50) * 50;
+}
+
+function getVehicleIconName(
+  vehicleType?: string
+): React.ComponentProps<typeof Ionicons>["name"] {
+  const v = normalizeVehicle(vehicleType);
+  if (v === "BICYCLE") return "bicycle";
+  if (v === "CAR") return "car";
+  return "flash";
 }
 
 function haversineKm(
@@ -144,6 +199,7 @@ async function buildLegRoute(
 ): Promise<{
   geometry: GeoJSON.LineString;
   label: string;
+  km: number;
 }> {
   if (token) {
     try {
@@ -157,6 +213,7 @@ async function buildLegRoute(
         return {
           geometry: route.geometry,
           label: `${km.toFixed(1)} km • ${mins} min`,
+          km,
         };
       }
     } catch {
@@ -172,20 +229,37 @@ async function buildLegRoute(
       coordinates: [start, end],
     },
     label: `${km.toFixed(1)} km • ${mins} min`,
+    km,
   };
 }
 
 function normalizeDispatchOrder(
   item: any,
-  symbol = "₦"
+  symbol = "₦",
+  fallbackVehicle: "BICYCLE" | "MOTORCYCLE" | "CAR" = "BICYCLE"
 ): IncomingDispatchOrder | null {
   if (!item) return null;
+  const orderCandidate =
+    item.order && typeof item.order === "object" ? item.order : item;
+
   const orderId = String(
-    item.id ?? item.order_id ?? item.reference ?? ""
+    orderCandidate.id ??
+      orderCandidate.order_id ??
+      orderCandidate.reference ??
+      ""
   ).trim();
   if (!orderId) return null;
 
-  const distRaw = item.distance_km ?? item.distance ?? item.total_distance;
+  const vehicleType = normalizeVehicle(
+    orderCandidate.required_vehicle ??
+      orderCandidate.vehicle_type ??
+      fallbackVehicle
+  );
+
+  const distRaw =
+    orderCandidate.distance_km ??
+    orderCandidate.distance ??
+    orderCandidate.total_distance;
   const distNum = parseNumeric(distRaw, -1);
   const distanceLabel =
     distNum > 0
@@ -197,68 +271,99 @@ function normalizeDispatchOrder(
       : "Nearby";
 
   const payoutCandidate = [
-    item.dynamic_earnings,
-    item.final_earnings,
-    item.base_earnings,
-    item.rider_earning,
-    item.estimated_earnings,
-    item.estimatedEarnings,
-    item.fare,
-    item.amount,
+    orderCandidate.dynamic_earnings,
+    orderCandidate.final_earnings,
+    orderCandidate.base_earnings,
+    orderCandidate.rider_earning,
+    orderCandidate.estimated_earnings,
+    orderCandidate.estimatedEarnings,
+    orderCandidate.fare,
+    orderCandidate.amount,
   ].find((val) => parseNumeric(val, 0) > 0);
 
+  const computedPayout =
+    payoutCandidate !== undefined
+      ? parseNumeric(payoutCandidate, 0)
+      : computeFairRiderPayout(distNum > 0 ? distNum : 2.5, vehicleType);
+
   const customerObj =
-    item.customer && typeof item.customer === "object" ? item.customer : {};
+    orderCandidate.customer && typeof orderCandidate.customer === "object"
+      ? orderCandidate.customer
+      : {};
   const customerFullName = [customerObj.first_name, customerObj.last_name]
     .filter(Boolean)
     .join(" ")
     .trim();
 
   const customerName = String(
-    item.customer_name ??
-      item.customerName ??
+    orderCandidate.customer_name ??
+      orderCandidate.customerName ??
       (customerFullName ||
         customerObj.full_name ||
         customerObj.username ||
-        item.pickup_contact_name ||
+        orderCandidate.pickup_contact_name ||
         "Customer")
   );
 
   const customerPhone = String(
-    item.customer_phone ??
-      item.customerPhone ??
+    orderCandidate.customer_phone ??
+      orderCandidate.customerPhone ??
       customerObj.phone_number ??
-      item.pickup_contact_phone ??
+      orderCandidate.pickup_contact_phone ??
       ""
   );
 
   const pickupCoords = extractCoordPair(
-    item,
+    orderCandidate,
     ["pickup_latitude", "pickup_lat", "origin_lat"],
     ["pickup_longitude", "pickup_lng", "origin_lng"]
   );
 
   const dropoffCoords = extractCoordPair(
-    item,
+    orderCandidate,
     ["dropoff_latitude", "dropoff_lat", "destination_lat"],
     ["dropoff_longitude", "dropoff_lng", "destination_lng"]
   );
 
   return {
     id: orderId,
-    pickup: String(item.pickup_address ?? item.pickup ?? "Pickup location"),
-    dropoff: String(item.dropoff_address ?? item.dropoff ?? "Dropoff location"),
+    pickup: String(
+      orderCandidate.pickup_address ??
+        orderCandidate.pickup ??
+        "Pickup location"
+    ),
+    dropoff: String(
+      orderCandidate.dropoff_address ??
+        orderCandidate.dropoff ??
+        "Dropoff location"
+    ),
     pickupCoords,
     dropoffCoords,
     distance: distanceLabel,
-    estimatedEarnings: formatNairaAmount(payoutCandidate ?? 0, symbol),
+    estimatedEarnings: formatNairaAmount(computedPayout, symbol),
     customerName,
     customerPhone,
     packageType: String(
-      item.package_type ?? item.packageType ?? "Parcel Delivery"
+      orderCandidate.package_type ??
+        orderCandidate.packageType ??
+        "Parcel Delivery"
     ),
-    raw: item,
+    vehicleType,
+    status: String(orderCandidate.status ?? "").toUpperCase(),
+    raw: orderCandidate,
   };
+}
+
+function extractOrdersList(payload: any): any[] {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.results)) return payload.results;
+  if (Array.isArray(payload?.orders)) return payload.orders;
+  if (payload?.order && typeof payload.order === "object") return [payload.order];
+  if (payload?.active_order && typeof payload.active_order === "object") {
+    return [payload.active_order];
+  }
+  if (payload?.id) return [payload];
+  return [];
 }
 
 export default function RiderHomeScreen({
@@ -267,10 +372,13 @@ export default function RiderHomeScreen({
   minimumFloat = 500,
   isFrozen = false,
   currencySymbol = "₦",
+  riderVehicleType = "BICYCLE",
+  profileVehicleType,
   stats,
   onTopUp = () => {},
   onNavigateTab = () => {},
   onSimulateIncomingOrder = () => {},
+  onOpenActiveOrder,
 }: Props) {
   const insets = useSafeAreaInsets();
   const cameraRef = useRef<Mapbox.Camera>(null);
@@ -282,6 +390,9 @@ export default function RiderHomeScreen({
   const [liveBalance, setLiveBalance] = useState<number>(walletBalance);
   const [liveMinFloat, setLiveMinFloat] = useState<number>(minimumFloat);
   const [liveIsFrozen, setLiveIsFrozen] = useState<boolean>(isFrozen);
+  const [vehicleType, setVehicleType] = useState<
+    "BICYCLE" | "MOTORCYCLE" | "CAR"
+  >(normalizeVehicle(profileVehicleType ?? riderVehicleType));
   const [liveStats, setLiveStats] = useState<RiderStatsSummary>({
     todaysRuns: propRuns,
     todaysEarnings: propEarnings,
@@ -293,6 +404,9 @@ export default function RiderHomeScreen({
     3.505,
     6.4698,
   ]);
+  const [activeOrder, setActiveOrder] = useState<IncomingDispatchOrder | null>(
+    null
+  );
   const [incomingOrder, setIncomingOrder] =
     useState<IncomingDispatchOrder | null>(null);
   const [routeOverlay, setRouteOverlay] = useState<RouteOverlayState>({
@@ -309,6 +423,7 @@ export default function RiderHomeScreen({
   const pulseAnim = useRef(new Animated.Value(0)).current;
   const dotPulse = useRef(new Animated.Value(1)).current;
   const pollingBusyRef = useRef(false);
+  const activeOrderBusyRef = useRef(false);
   const walletBusyRef = useRef(false);
   const appStateRef = useRef(AppState.currentState);
   const declinedIdsRef = useRef<Set<string>>(new Set());
@@ -317,33 +432,140 @@ export default function RiderHomeScreen({
   useRiderLocationHeartbeat({ isOnline, intervalMs: 5000 });
 
   useEffect(() => {
+    setVehicleType(normalizeVehicle(profileVehicleType ?? riderVehicleType));
+  }, [profileVehicleType, riderVehicleType]);
+
+  // Read rider's actual vehicle from profile endpoint so bicycle is never mislabeled
+  useEffect(() => {
+    let active = true;
+    axiosInstance
+      .get("auth/users/me/", { timeout: 8000 })
+      .then((res) => {
+        if (!active) return;
+        const u = res.data || {};
+        const rp = u.rider_profile || u.profile || {};
+        const foundVehicle =
+          rp.vehicle_type || u.vehicle_type || rp.vehicle || u.vehicle;
+        if (foundVehicle) {
+          setVehicleType(normalizeVehicle(foundVehicle));
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Continuously watch rider's live movement on the map
+  useEffect(() => {
     let mounted = true;
+    let watcher: Location.LocationSubscription | null = null;
+
     (async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
         if (status !== "granted") return;
-        const pos = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
+
+        const initial = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.High,
         });
-        if (!mounted) return;
-        const next: [number, number] = [
-          pos.coords.longitude,
-          pos.coords.latitude,
-        ];
-        setRiderCoords(next);
-        cameraRef.current?.setCamera({
-          centerCoordinate: next,
-          zoomLevel: 14,
-          animationDuration: 600,
-        });
+        if (mounted) {
+          const startCoords: [number, number] = [
+            initial.coords.longitude,
+            initial.coords.latitude,
+          ];
+          setRiderCoords(startCoords);
+          cameraRef.current?.setCamera({
+            centerCoordinate: startCoords,
+            zoomLevel: 14.5,
+            animationDuration: 600,
+          });
+        }
+
+        watcher = await Location.watchPositionAsync(
+          {
+            accuracy: Location.Accuracy.High,
+            timeInterval: 2000,
+            distanceInterval: 5,
+          },
+          (pos) => {
+            if (!mounted) return;
+            const movedCoords: [number, number] = [
+              pos.coords.longitude,
+              pos.coords.latitude,
+            ];
+            setRiderCoords(movedCoords);
+            if (!incomingOrder) {
+              cameraRef.current?.setCamera({
+                centerCoordinate: movedCoords,
+                animationDuration: 500,
+              });
+            }
+          }
+        );
       } catch {
-        // Keep default center
+        // Keep last known coordinates
       }
     })();
+
     return () => {
       mounted = false;
+      watcher?.remove();
     };
-  }, []);
+  }, [incomingOrder]);
+
+  const openOrderTracker = useCallback(
+    (targetOrder: IncomingDispatchOrder) => {
+      if (onOpenActiveOrder) {
+        onOpenActiveOrder(targetOrder);
+        return;
+      }
+      if (navigation?.navigate) {
+        navigation.navigate("ActiveOrderTracker", {
+          order: targetOrder,
+          orderId: targetOrder.id,
+          raw: targetOrder.raw,
+        });
+        return;
+      }
+      onSimulateIncomingOrder(targetOrder);
+    },
+    [navigation, onOpenActiveOrder, onSimulateIncomingOrder]
+  );
+
+  const checkActiveOrder = useCallback(async () => {
+    if (activeOrderBusyRef.current) return;
+    activeOrderBusyRef.current = true;
+
+    try {
+      const res = await axiosInstance.get("orders/active/", {
+        timeout: 8000,
+      });
+      const list = extractOrdersList(res.data);
+      const matched = list
+        .map((item) =>
+          normalizeDispatchOrder(item, currencySymbol, vehicleType)
+        )
+        .find(
+          (item): item is IncomingDispatchOrder =>
+            Boolean(item) &&
+            ACTIVE_ORDER_STATUSES.has(String(item?.status || "").toUpperCase())
+        );
+
+      setActiveOrder(matched || null);
+      if (matched) {
+        openOrderTracker(matched);
+      }
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 404 || status === 204) {
+        setActiveOrder(null);
+      }
+    } finally {
+      activeOrderBusyRef.current = false;
+    }
+  }, [currencySymbol, openOrderTracker, vehicleType]);
 
   useEffect(() => {
     setLiveBalance(walletBalance);
@@ -391,6 +613,9 @@ export default function RiderHomeScreen({
       if (typeof data.is_frozen === "boolean") {
         setLiveIsFrozen(data.is_frozen);
       }
+      if (data.vehicle_type) {
+        setVehicleType(normalizeVehicle(data.vehicle_type));
+      }
 
       setLiveStats((prev) => ({
         todaysRuns:
@@ -418,9 +643,11 @@ export default function RiderHomeScreen({
 
   useEffect(() => {
     checkWalletBalance();
+    checkActiveOrder();
 
     const unsubscribeFocus = navigation?.addListener?.("focus", () => {
       checkWalletBalance();
+      checkActiveOrder();
     });
 
     const sub = AppState.addEventListener("change", (nextState) => {
@@ -432,6 +659,7 @@ export default function RiderHomeScreen({
         nextState === "active"
       ) {
         checkWalletBalance();
+        checkActiveOrder();
       }
     });
 
@@ -439,7 +667,12 @@ export default function RiderHomeScreen({
       unsubscribeFocus?.();
       sub.remove();
     };
-  }, [checkWalletBalance, navigation]);
+  }, [checkActiveOrder, checkWalletBalance, navigation]);
+
+  useEffect(() => {
+    const interval = setInterval(checkActiveOrder, isOnline ? 5000 : 12000);
+    return () => clearInterval(interval);
+  }, [checkActiveOrder, isOnline]);
 
   const canGoOnline = !liveIsFrozen && liveBalance >= liveMinFloat;
 
@@ -483,7 +716,6 @@ export default function RiderHomeScreen({
     dotPulse.setValue(1);
   }, [isOnline, dotPulse, pulseAnim]);
 
-  // Draw Pickup (Emerald) & Dropoff (Crimson) legs on the map when an offer arrives
   useEffect(() => {
     if (!incomingOrder) {
       setRouteOverlay({
@@ -494,28 +726,12 @@ export default function RiderHomeScreen({
         pickupDistanceText: "",
         dropoffDistanceText: "",
       });
-      cameraRef.current?.setCamera({
-        centerCoordinate: riderCoords,
-        zoomLevel: 14,
-        animationDuration: 600,
-      });
       return;
     }
 
     let cancelled = false;
 
     (async () => {
-      let origin = riderCoords;
-      try {
-        const pos = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        });
-        origin = [pos.coords.longitude, pos.coords.latitude];
-        if (!cancelled) setRiderCoords(origin);
-      } catch {
-        // Use existing riderCoords
-      }
-
       const pCoords =
         incomingOrder.pickupCoords ??
         (await geocodeLagosPlace(incomingOrder.pickup));
@@ -525,12 +741,31 @@ export default function RiderHomeScreen({
 
       if (cancelled || !pCoords) return;
 
-      const pickupLeg = await buildLegRoute(origin, pCoords);
+      const pickupLeg = await buildLegRoute(riderCoords, pCoords);
       const dropoffLeg = dCoords
         ? await buildLegRoute(pCoords, dCoords)
         : null;
 
       if (cancelled) return;
+
+      const totalKm = pickupLeg.km + (dropoffLeg?.km || 0);
+      const activeVehicle = normalizeVehicle(
+        incomingOrder.vehicleType || vehicleType
+      );
+      const fairPayout = computeFairRiderPayout(totalKm, activeVehicle);
+
+      setIncomingOrder((prev) => {
+        if (!prev || prev.id !== incomingOrder.id) return prev;
+        const currentNum = parseNumeric(prev.estimatedEarnings, 0);
+        return {
+          ...prev,
+          distance: `${totalKm.toFixed(1)} km`,
+          estimatedEarnings:
+            currentNum > 0
+              ? prev.estimatedEarnings
+              : formatNairaAmount(fairPayout, currencySymbol),
+        };
+      });
 
       setRouteOverlay({
         pickupCoords: pCoords,
@@ -553,7 +788,7 @@ export default function RiderHomeScreen({
           : incomingOrder.distance,
       });
 
-      const allPts: [number, number][] = [origin, pCoords];
+      const allPts: [number, number][] = [riderCoords, pCoords];
       if (dCoords) allPts.push(dCoords);
 
       const lngs = allPts.map((pt) => pt[0]);
@@ -561,7 +796,7 @@ export default function RiderHomeScreen({
       cameraRef.current?.fitBounds(
         [Math.max(...lngs), Math.max(...lats)],
         [Math.min(...lngs), Math.min(...lats)],
-        [95, 44, 340, 44],
+        [110, 44, 340, 44],
         700
       );
     })();
@@ -569,7 +804,7 @@ export default function RiderHomeScreen({
     return () => {
       cancelled = true;
     };
-  }, [incomingOrder]);
+  }, [incomingOrder?.id, currencySymbol, vehicleType]);
 
   const pollIncomingOrders = useCallback(async () => {
     if (!isOnline || incomingOrder || pollingBusyRef.current) return;
@@ -579,15 +814,14 @@ export default function RiderHomeScreen({
       const res = await axiosInstance.get("orders/available/", {
         timeout: 8000,
       });
-      const candidate = Array.isArray(res.data)
-        ? res.data[0]
-        : Array.isArray(res.data?.results)
-        ? res.data.results[0]
-        : Array.isArray(res.data?.orders)
-        ? res.data.orders[0]
-        : res.data?.order ?? null;
+      const list = extractOrdersList(res.data);
+      const candidate = list[0] ?? null;
 
-      const normalized = normalizeDispatchOrder(candidate, currencySymbol);
+      const normalized = normalizeDispatchOrder(
+        candidate,
+        currencySymbol,
+        vehicleType
+      );
       if (normalized && !declinedIdsRef.current.has(normalized.id)) {
         setIncomingOrder(normalized);
       }
@@ -602,7 +836,7 @@ export default function RiderHomeScreen({
     } finally {
       pollingBusyRef.current = false;
     }
-  }, [currencySymbol, incomingOrder, isOnline]);
+  }, [currencySymbol, incomingOrder, isOnline, vehicleType]);
 
   useEffect(() => {
     if (!isOnline || incomingOrder) return;
@@ -636,7 +870,7 @@ export default function RiderHomeScreen({
       if (!nextValue) {
         setIsOnline(false);
         axiosInstance
-          .patch("riders/location/", {
+          .patch("orders/location/", {
             latitude: riderCoords[1],
             longitude: riderCoords[0],
             is_available: false,
@@ -676,19 +910,23 @@ export default function RiderHomeScreen({
   );
 
   const triggerSimulatedOrder = useCallback(() => {
+    const sampleDistKm = 6.4;
+    const fairAmount = computeFairRiderPayout(sampleDistKm, vehicleType);
     setIncomingOrder({
       id: "CDX-94821",
       pickup: "Bola Matanmi St, Lekki Phase 1",
       dropoff: "Royal Garden Estate, Ajah",
       pickupCoords: [3.4756, 6.4478],
       dropoffCoords: [3.5535, 6.4738],
-      distance: "4.2 km",
-      estimatedEarnings: `${currencySymbol}2,600`,
+      distance: `${sampleDistKm.toFixed(1)} km`,
+      estimatedEarnings: formatNairaAmount(fairAmount, currencySymbol),
       customerName: "Paul O.",
       customerPhone: "+2348031234567",
       packageType: "Documents & Laptop Box",
+      vehicleType,
+      status: "PENDING",
     });
-  }, [currencySymbol]);
+  }, [currencySymbol, vehicleType]);
 
   const handleAcceptOrder = async () => {
     if (!incomingOrder || isActionSubmitting) return;
@@ -696,16 +934,26 @@ export default function RiderHomeScreen({
     setIsActionSubmitting(true);
 
     try {
+      let backendOrderObj = acceptedOrder.raw;
       const numericId = Number(acceptedOrder.id);
       if (Number.isInteger(numericId) && numericId > 0) {
-        await axiosInstance.post(
+        const res = await axiosInstance.post(
           `orders/${numericId}/accept/`,
           {},
           { timeout: 10000 }
         );
+        backendOrderObj = res.data?.order || res.data || acceptedOrder.raw;
       }
+
+      const normalizedAccepted: IncomingDispatchOrder = {
+        ...acceptedOrder,
+        status: String(backendOrderObj?.status || "ACCEPTED").toUpperCase(),
+        raw: backendOrderObj,
+      };
+
       setIncomingOrder(null);
-      onSimulateIncomingOrder(acceptedOrder);
+      setActiveOrder(normalizedAccepted);
+      openOrderTracker(normalizedAccepted);
     } catch (err: any) {
       const msg =
         err?.response?.data?.error ||
@@ -713,6 +961,7 @@ export default function RiderHomeScreen({
         "Could not accept order. It may have been assigned to another rider.";
       Alert.alert("Order Unavailable", msg);
       setIncomingOrder(null);
+      checkActiveOrder();
     } finally {
       setIsActionSubmitting(false);
     }
@@ -724,9 +973,14 @@ export default function RiderHomeScreen({
     setIncomingOrder(null);
   };
 
+  const displayedVehicle = normalizeVehicle(
+    incomingOrder?.vehicleType || vehicleType
+  );
+  const riderIcon = getVehicleIconName(displayedVehicle);
+
   return (
     <View className="flex-1 bg-[#06090F]">
-      {/* MAPBOX MAP & PICKUP/DROPOFF ROUTES */}
+      {/* MAPBOX MAP & LIVE RIDER + PICKUP/DROPOFF ROUTES */}
       <View className="absolute inset-0 bg-[#0B101D]">
         {token ? (
           <Mapbox.MapView
@@ -740,7 +994,7 @@ export default function RiderHomeScreen({
               ref={cameraRef}
               defaultSettings={{
                 centerCoordinate: riderCoords,
-                zoomLevel: 13,
+                zoomLevel: 14,
               }}
             />
 
@@ -779,6 +1033,23 @@ export default function RiderHomeScreen({
                 />
               </Mapbox.ShapeSource>
             )}
+
+            {/* LIVE MOVING RIDER VEHICLE MARKER */}
+            <Mapbox.PointAnnotation
+              id="liveRiderVehiclePin"
+              coordinate={riderCoords}
+            >
+              <View className="items-center">
+                <View className="h-9 w-9 items-center justify-center rounded-full border-2 border-white bg-[#E11D48] shadow-xl">
+                  <Ionicons name={riderIcon} size={17} color="#FFFFFF" />
+                </View>
+                <View className="mt-1 rounded-md border border-slate-700 bg-[#090D16]/95 px-1.5 py-0.5">
+                  <Text className="text-[9px] font-black uppercase text-white">
+                    {displayedVehicle}
+                  </Text>
+                </View>
+              </View>
+            </Mapbox.PointAnnotation>
 
             {/* PICKUP PIN + DISTANCE CALLOUT */}
             {routeOverlay.pickupCoords && (
@@ -848,12 +1119,6 @@ export default function RiderHomeScreen({
               }}
               className="h-48 w-48 rounded-full border-2 border-[#10B981] bg-[#10B981]/10"
             />
-
-            <View className="absolute h-12 w-12 items-center justify-center rounded-full border border-[#10B981] bg-[#10B981]/20 shadow-2xl">
-              <View className="h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-[#E11D48] shadow-lg">
-                <Ionicons name="bicycle" size={12} color="#FFFFFF" />
-              </View>
-            </View>
           </View>
         )}
       </View>
@@ -929,7 +1194,7 @@ export default function RiderHomeScreen({
               </Text>
               <Text className="text-[9px] text-slate-400">
                 {isOnline
-                  ? "Radar active • Stay in demand areas"
+                  ? `Radar active • ${displayedVehicle} live on map`
                   : canGoOnline
                   ? "Go online to start receiving package requests"
                   : `Min float ${currencySymbol}${liveMinFloat.toLocaleString()} needed to go online`}
@@ -946,8 +1211,44 @@ export default function RiderHomeScreen({
         </View>
       </View>
 
+      {/* ACTIVE ACCEPTED ORDER BANNER */}
+      {activeOrder && !incomingOrder && (
+        <View className="absolute left-4 right-4 top-44 z-20 rounded-2xl border border-emerald-500/40 bg-[#090D16]/95 p-3.5 shadow-2xl">
+          <View className="flex-row items-center justify-between gap-2">
+            <View className="flex-1">
+              <View className="flex-row items-center gap-1.5">
+                <View className="h-2 w-2 rounded-full bg-emerald-400" />
+                <Text className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
+                  Active Order #{activeOrder.id} •{" "}
+                  {activeOrder.status || "ACCEPTED"}
+                </Text>
+              </View>
+              <Text
+                className="mt-1 text-xs font-bold text-white"
+                numberOfLines={1}
+              >
+                {activeOrder.pickup} → {activeOrder.dropoff}
+              </Text>
+              <Text className="mt-0.5 text-[11px] font-extrabold text-emerald-400">
+                {activeOrder.estimatedEarnings} • {activeOrder.distance}
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              onPress={() => openOrderTracker(activeOrder)}
+              className="rounded-xl bg-emerald-500 px-3.5 py-2.5 shadow-lg"
+              activeOpacity={0.85}
+            >
+              <Text className="text-xs font-black text-slate-950">
+                Track Order
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
       {/* TEST TRIGGER BUTTON */}
-      {isOnline && !incomingOrder && (
+      {isOnline && !incomingOrder && !activeOrder && (
         <View className="absolute left-4 right-4 top-48 z-10 items-center">
           <TouchableOpacity
             onPress={triggerSimulatedOrder}
@@ -1007,53 +1308,58 @@ export default function RiderHomeScreen({
         </View>
       )}
 
-      {/* INCOMING REQUEST MODAL (YOUR EXACT DARK/CRIMSON/EMERALD DESIGN) */}
+      {/* NON-BLOCKING INCOMING REQUEST SHEET SO RIDER STAYS ON MAP & SEES MOVEMENT */}
       <Modal
         visible={!!incomingOrder}
         animationType="slide"
         transparent
         onRequestClose={handleDeclineOrder}
       >
-        <View className="flex-1 justify-end bg-transparent pointer-events-box-none">
+        <View
+          className="flex-1 justify-end bg-transparent"
+          pointerEvents="box-none"
+        >
           <View
             className="rounded-t-[32px] border-t border-slate-800 bg-[#090D16]/95 p-5 shadow-2xl"
-            style={{ paddingBottom: Math.max(insets.bottom + 10, 20) }}
+            style={{ paddingBottom: Math.max(insets.bottom + 12, 24) }}
           >
-            <View className="mb-4 h-1.5 w-12 self-center rounded-full bg-slate-700" />
-
-            <View className="mb-4 flex-row items-center justify-between">
-              <View className="flex-row items-center gap-2 rounded-full border border-[#E11D48]/30 bg-[#E11D48]/10 px-3 py-1">
-                <Ionicons name="time-outline" size={14} color="#E11D48" />
-                <Text className="text-xs font-black uppercase text-[#E11D48]">
-                  Accept in {timeLeft}s
+            <View className="mb-3 flex-row items-center justify-between">
+              <View className="rounded-full border border-[#E11D48]/40 bg-[#E11D48]/15 px-3 py-1">
+                <Text className="text-[10px] font-black uppercase tracking-wider text-[#FB7185]">
+                  New Delivery Request • #{incomingOrder?.id}
                 </Text>
               </View>
-
-              <Text className="text-2xl font-black text-emerald-400">
-                {incomingOrder?.estimatedEarnings}
-              </Text>
+              <View className="rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1">
+                <Text className="text-xs font-black text-amber-400">
+                  {timeLeft}s
+                </Text>
+              </View>
             </View>
 
-            <View className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-              <View
-                className="h-full rounded-full bg-[#E11D48]"
-                style={{ width: `${(timeLeft / 15) * 100}%` }}
-              />
+            <View className="mb-4 flex-row items-baseline justify-between">
+              <View>
+                <Text className="text-[10px] font-bold uppercase text-slate-400">
+                  Fair Rider Payout (85%)
+                </Text>
+                <Text className="text-2xl font-black text-emerald-400">
+                  {incomingOrder?.estimatedEarnings}
+                </Text>
+              </View>
+              <View className="items-end">
+                <Text className="text-[10px] font-bold uppercase text-slate-400">
+                  Distance & Vehicle
+                </Text>
+                <Text className="text-xs font-bold text-white">
+                  {incomingOrder?.distance} • {displayedVehicle}
+                </Text>
+              </View>
             </View>
 
-            <Text className="mb-1 text-base font-extrabold text-white">
-              {incomingOrder?.packageType}
-            </Text>
-            <Text className="mb-4 text-xs text-slate-400">
-              Customer: {incomingOrder?.customerName} •{" "}
-              {routeOverlay.dropoffDistanceText || incomingOrder?.distance}
-            </Text>
-
-            <View className="mb-5 rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
-              <View className="mb-3 flex-row items-center">
-                <View className="mr-3 h-3 w-3 rounded-full bg-emerald-500" />
-                <View className="flex-1 pr-2">
-                  <Text className="text-[10px] font-bold uppercase text-emerald-400">
+            <View className="mb-4 rounded-2xl border border-slate-800 bg-[#111B2A] p-3.5">
+              <View className="mb-2.5 flex-row items-center">
+                <View className="mr-3 h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                <View className="flex-1">
+                  <Text className="text-[9px] font-bold uppercase text-slate-400">
                     Pickup
                   </Text>
                   <Text
@@ -1063,17 +1369,12 @@ export default function RiderHomeScreen({
                     {incomingOrder?.pickup}
                   </Text>
                 </View>
-                {!!routeOverlay.pickupDistanceText && (
-                  <Text className="text-[10px] font-extrabold text-emerald-400">
-                    {routeOverlay.pickupDistanceText}
-                  </Text>
-                )}
               </View>
 
               <View className="flex-row items-center">
-                <View className="mr-3 h-3 w-3 rounded-full bg-[#E11D48]" />
-                <View className="flex-1 pr-2">
-                  <Text className="text-[10px] font-bold uppercase text-[#E11D48]">
+                <View className="mr-3 h-2.5 w-2.5 rounded-full bg-[#E11D48]" />
+                <View className="flex-1">
+                  <Text className="text-[9px] font-bold uppercase text-slate-400">
                     Drop-off
                   </Text>
                   <Text
@@ -1083,11 +1384,6 @@ export default function RiderHomeScreen({
                     {incomingOrder?.dropoff}
                   </Text>
                 </View>
-                {!!routeOverlay.dropoffDistanceText && (
-                  <Text className="text-[10px] font-extrabold text-[#FB7185]">
-                    {routeOverlay.dropoffDistanceText}
-                  </Text>
-                )}
               </View>
             </View>
 
@@ -1095,9 +1391,10 @@ export default function RiderHomeScreen({
               <TouchableOpacity
                 onPress={handleDeclineOrder}
                 disabled={isActionSubmitting}
-                className="flex-1 items-center rounded-2xl border border-slate-800 bg-slate-900 py-4"
+                className="flex-1 items-center justify-center rounded-2xl border border-slate-800 bg-[#111B2A] py-4"
+                activeOpacity={0.8}
               >
-                <Text className="text-sm font-bold text-slate-400">
+                <Text className="text-xs font-black uppercase tracking-wider text-slate-300">
                   Decline
                 </Text>
               </TouchableOpacity>
@@ -1105,12 +1402,20 @@ export default function RiderHomeScreen({
               <TouchableOpacity
                 onPress={handleAcceptOrder}
                 disabled={isActionSubmitting}
-                className="flex-1 items-center rounded-2xl bg-[#E11D48] py-4 shadow-lg"
+                className="flex-[2] flex-row items-center justify-center gap-2 rounded-2xl bg-[#E11D48] py-4 shadow-lg"
+                activeOpacity={0.85}
               >
-                <Text className="text-sm font-black text-white">
-                  {isActionSubmitting
-                    ? "Accepting..."
-                    : `Accept Order (${timeLeft}s)`}
+                {isActionSubmitting ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Ionicons
+                    name="checkmark-circle"
+                    size={18}
+                    color="#FFFFFF"
+                  />
+                )}
+                <Text className="text-xs font-black uppercase tracking-wider text-white">
+                  {isActionSubmitting ? "Accepting..." : "Accept Order"}
                 </Text>
               </TouchableOpacity>
             </View>

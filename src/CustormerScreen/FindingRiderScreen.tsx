@@ -57,6 +57,21 @@ const calculateFareFromDistance = (
   return Math.max(minFare, rounded);
 };
 
+const BROAD_PICKUP_LABELS = new Set([
+  "",
+  "lagos",
+  "lagos, nigeria",
+  "nigeria",
+  "current location",
+  "pickup location",
+  "unknown",
+]);
+
+function isBroadPickupLabel(val: unknown): boolean {
+  const clean = String(val ?? "").trim().toLowerCase();
+  return BROAD_PICKUP_LABELS.has(clean);
+}
+
 export default function FindingRiderScreen() {
   const insets = useSafeAreaInsets();
   const navigation =
@@ -65,7 +80,6 @@ export default function FindingRiderScreen() {
 
   const params = (route.params || {}) as Record<string, any>;
   const orderId = params.orderId || "1";
-  const pickupName = params.pickup || "Current Location";
   const dropoffName = params.dropoff || "Destination";
   const vehicleType = params.vehicleType || params.vehicleId || "MOTORCYCLE";
 
@@ -77,6 +91,70 @@ export default function FindingRiderScreen() {
     Array.isArray(params.dropoffCoords) && params.dropoffCoords.length === 2
       ? params.dropoffCoords
       : null;
+
+  const initialPickupName = String(params.pickup || "Current Location").trim();
+  const [pickupName, setPickupName] = useState<string>(initialPickupName);
+  const syncedPickupRef = useRef<string>(initialPickupName);
+
+  useEffect(() => {
+    setPickupName(initialPickupName);
+  }, [initialPickupName]);
+
+  useEffect(() => {
+    let active = true;
+
+    const syncResolvedPickup = async (resolvedAddress: string) => {
+      const clean = resolvedAddress.trim();
+      if (!clean || isBroadPickupLabel(clean)) return;
+      if (active) setPickupName(clean);
+      if (syncedPickupRef.current === clean || !orderId) return;
+      syncedPickupRef.current = clean;
+
+      try {
+        await api.patch(`/orders/${orderId}/`, {
+          pickup_address: clean,
+          pickup_latitude: pickupCoords[1],
+          pickup_longitude: pickupCoords[0],
+        });
+      } catch {
+        // Fallback if order PATCH isn't allowed on this endpoint
+      }
+    };
+
+    if (!isBroadPickupLabel(initialPickupName)) {
+      syncResolvedPickup(initialPickupName);
+      return () => {
+        active = false;
+      };
+    }
+
+    if (!MAPBOX_TOKEN) return;
+
+    const [lng, lat] = pickupCoords;
+    const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${lng},${lat}.json?types=address,poi,neighborhood,locality&limit=1&access_token=${encodeURIComponent(
+      MAPBOX_TOKEN
+    )}`;
+
+    fetch(url)
+      .then((res) => res.json())
+      .then((data) => {
+        if (!active) return;
+        const feature = data?.features?.[0];
+        const streetAddress = String(
+          feature?.place_name || feature?.text || ""
+        ).trim();
+        if (streetAddress && !isBroadPickupLabel(streetAddress)) {
+          syncResolvedPickup(streetAddress);
+        }
+      })
+      .catch((err) => {
+        console.log("Pickup reverse-geocode error:", err);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [initialPickupName, orderId, pickupCoords[0], pickupCoords[1]]);
 
   const passedNumeric = Number(params.numericPrice) || 0;
   const parsedRouteFare =
@@ -113,9 +191,6 @@ export default function FindingRiderScreen() {
   const bounceAnim = useRef(new Animated.Value(1)).current;
   const sweepBarAnim = useRef(new Animated.Value(0)).current;
   const [isCancelling, setIsCancelling] = useState(false);
-
-
-
 
   useEffect(() => {
     const startInfiniteRing = (animVal: Animated.Value) => {
@@ -249,6 +324,17 @@ export default function FindingRiderScreen() {
         const data = response.data;
         const orderObj = data.order || data;
 
+        const backendPickup = String(
+          orderObj.pickup_address || orderObj.pickup || ""
+        ).trim();
+        if (
+          backendPickup &&
+          !isBroadPickupLabel(backendPickup) &&
+          isBroadPickupLabel(pickupName)
+        ) {
+          setPickupName(backendPickup);
+        }
+
         const backendDistance = Number(
           orderObj.distance_km ?? orderObj.distance ?? 0
         );
@@ -332,6 +418,7 @@ export default function FindingRiderScreen() {
     vehicleType,
     fareAmount,
     initialCalculatedFare,
+    pickupName,
   ]);
 
   const formatTimer = (secs: number) => {
@@ -394,17 +481,29 @@ export default function FindingRiderScreen() {
   };
 
   const handleCancelRequest = async () => {
-  if (isCancelling) return;
-  setIsCancelling(true);
-  try {
-    await api.patch(`/orders/${orderId}/status/`, { status: "CANCELLED" });
-  } catch (err) {
-    console.log("Cancel order error:", err);
-  } finally {
-    setIsCancelling(false);
-    navigation.goBack();
-  }
-};
+    if (isCancelling) return;
+    setIsCancelling(true);
+    try {
+      await api.patch(`/orders/${orderId}/status/`, {
+        status: "CANCELLED",
+        reason: "Cancelled by customer",
+      });
+      navigation.goBack();
+    } catch (err: any) {
+      const data = err?.response?.data;
+      console.log("Cancel status 400 payload:", data);
+      const msg =
+        data?.error ||
+        data?.detail ||
+        data?.message ||
+        (typeof data === "string" ? data : JSON.stringify(data)) ||
+        "Could not cancel order.";
+      Alert.alert("Cancel Failed", String(msg));
+    } finally {
+      setIsCancelling(false);
+    }
+  };
+
 
   const spin = rotateAnim.interpolate({
     inputRange: [0, 1],
@@ -682,16 +781,15 @@ export default function FindingRiderScreen() {
             </View>
 
             <TouchableOpacity
-                onPress={handleCancelRequest}
-                disabled={isCancelling}
-                className="bg-[#E11D48] rounded-2xl py-3.5 items-center justify-center shadow-lg"
-                activeOpacity={0.85}
-              >
-                <Text className="text-white font-black text-sm">
-                  {isCancelling ? "Cancelling..." : "Cancel request"}
-                </Text>
+              onPress={handleCancelRequest}
+              disabled={isCancelling}
+              className="bg-[#E11D48] rounded-2xl py-3.5 items-center justify-center shadow-lg"
+              activeOpacity={0.85}
+            >
+              <Text className="text-white font-black text-sm">
+                {isCancelling ? "Cancelling..." : "Cancel request"}
+              </Text>
             </TouchableOpacity>
-
           </View>
         )}
       </View>

@@ -29,7 +29,15 @@ export default function RiderTabs({
   onLogout,
 }: RiderTabsProps) {
   const insets = useSafeAreaInsets();
-  const rootNav = navigation;
+
+  const openTracker = (tabNav: any, orderPayload: any) => {
+    const stackNav = navigation || tabNav.getParent?.() || tabNav;
+    stackNav.navigate("ActiveOrderTracker", {
+      order: orderPayload,
+      orderId: orderPayload?.id,
+      raw: orderPayload?.raw ?? orderPayload,
+    });
+  };
 
   return (
     <Tab.Navigator
@@ -68,11 +76,12 @@ export default function RiderTabs({
               if (tab === "history") props.navigation.navigate("RiderOrders");
               if (tab === "wallet") props.navigation.navigate("RiderWallet");
             }}
-            onSimulateIncomingOrder={(orderPayload) => {
-              (rootNav || props.navigation).navigate("ActiveOrderTracker", {
-                order: orderPayload,
-              });
-            }}
+            onSimulateIncomingOrder={(orderPayload) =>
+              openTracker(props.navigation, orderPayload)
+            }
+            onOpenActiveOrder={(orderPayload) =>
+              openTracker(props.navigation, orderPayload)
+            }
           />
         )}
       </Tab.Screen>
@@ -90,11 +99,7 @@ export default function RiderTabs({
           <RiderOrdersScreen
             {...props}
             onBack={() => props.navigation.navigate("RiderHome")}
-            onSelectOrder={(order) => {
-              (rootNav || props.navigation).navigate("ActiveOrderTracker", {
-                order,
-              });
-            }}
+            onSelectOrder={(order) => openTracker(props.navigation, order)}
           />
         )}
       </Tab.Screen>
