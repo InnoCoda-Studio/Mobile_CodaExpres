@@ -2,6 +2,7 @@
   "expo": {
     "name": "CodaExpress",
     "slug": "CodaExpress",
+    "scheme": "codaexpress",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/codaexpress-logo.png",
@@ -18,7 +19,7 @@
       },
       "softwareKeyboardLayoutMode": "pan",
       "predictiveBackGestureEnabled": false,
-      "package": "com.anonymous.CodaExpress"
+      "package": "com.innocoda.codaexpress"
     },
     "web": {
       "favicon": "./assets/favicon.png"

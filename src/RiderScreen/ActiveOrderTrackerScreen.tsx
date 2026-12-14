@@ -13,13 +13,16 @@ import {
   ActivityIndicator,
   Animated,
   PanResponder,
-  Clipboard,
   Image,
 } from "react-native";
 import Mapbox from "@rnmapbox/maps";
 import * as Location from "expo-location";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import * as Clipboard from "expo-clipboard";
+
+
+
 import apiClient, {
   updateOrderStatus,
   fetchOrderMessages,
@@ -1283,82 +1286,138 @@ export default function ActiveOrderTrackerScreen({
     });
   };
 
-  const handleOpenExternalMaps = async () => {
-    const destCoord =
-      deliveryStage === "to_pickup" ? pickupCoord : dropoffCoord || pickupCoord;
-    const destLabel =
-      deliveryStage === "to_pickup" ? pickupAddress : dropoffAddress;
-    const [destLng, destLat] = destCoord;
 
-    const candidates: { name: string; url: string }[] =
-      Platform.OS === "ios"
-        ? [
-            {
-              name: "Google Maps",
-              url: `comgooglemaps://?daddr=${destLat},${destLng}&directionsmode=driving`,
-            },
-            {
-              name: "Apple Maps",
-              url: `maps://?daddr=${destLat},${destLng}&dirflg=d`,
-            },
-            {
-              name: "Waze",
-              url: `waze://?ll=${destLat},${destLng}&navigate=yes`,
-            },
-          ]
-        : [
-            {
-              name: "Google Maps",
-              url: `google.navigation:q=${destLat},${destLng}`,
-            },
-            {
-              name: "Waze",
-              url: `waze://?ll=${destLat},${destLng}&navigate=yes`,
-            },
-            {
-              name: "Maps Browser",
-              url: `https://www.google.com/maps/dir/?api=1&destination=${destLat},${destLng}`,
-            },
-          ];
 
-    for (const app of candidates) {
-      try {
-        const supported = await Linking.canOpenURL(app.url);
-        if (supported) {
-          await Linking.openURL(app.url);
-          return;
-        }
-      } catch {
-        // Try next option
+const handleOpenExternalMaps = async () => {
+  const isPickupStage =
+    String(deliveryStage || "").trim().toLowerCase() === "to_pickup";
+
+  const rawCoord = isPickupStage
+    ? pickupCoord
+    : dropoffCoord || pickupCoord;
+
+  const destLabel = String(
+    (isPickupStage ? pickupAddress : dropoffAddress) ||
+      pickupAddress ||
+      "Lagos, Nigeria"
+  ).trim();
+
+  const hasValidCoords =
+    Array.isArray(rawCoord) &&
+    rawCoord.length >= 2 &&
+    Number.isFinite(Number(rawCoord[0])) &&
+    Number.isFinite(Number(rawCoord[1])) &&
+    Math.abs(Number(rawCoord[1])) > 0.0001 &&
+    Math.abs(Number(rawCoord[0])) > 0.0001;
+
+  const destLng = hasValidCoords ? Number(rawCoord[0]) : null;
+  const destLat = hasValidCoords ? Number(rawCoord[1]) : null;
+
+  // If coordinates are missing, geocode destLabel via Mapbox first
+  let resolvedLat = destLat;
+  let resolvedLng = destLng;
+  const mapboxToken = process.env.EXPO_PUBLIC_MAPBOX_TOKEN;
+
+  if ((resolvedLat === null || resolvedLng === null) && destLabel && mapboxToken) {
+    try {
+      const q = encodeURIComponent(
+        destLabel.toLowerCase().includes("lagos")
+          ? destLabel
+          : `${destLabel}, Lagos, Nigeria`
+      );
+      const res = await fetch(
+        `https://api.mapbox.com/geocoding/v5/mapbox.places/${q}.json?access_token=${encodeURIComponent(
+          mapboxToken
+        )}&country=ng&limit=1`
+      );
+      const data = await res.json();
+      const center = data?.features?.[0]?.center;
+      if (Array.isArray(center) && center.length >= 2) {
+        resolvedLng = Number(center[0]);
+        resolvedLat = Number(center[1]);
       }
+    } catch {
+      // Keep null and fall back to address search
     }
+  }
 
-    Alert.alert(
-      "Navigation Fallback",
-      `Could not launch Google Maps directly.\nDestination: ${destLabel}`,
-      [
-        {
-          text: "Copy Address & Coords",
-          onPress: () => {
-            Clipboard.setString(
-              `${destLabel} (${destLat.toFixed(5)}, ${destLng.toFixed(5)})`
-            );
-            Alert.alert("Copied", "Destination copied to clipboard.");
-          },
-        },
-        {
-          text: "Open Web Maps",
-          onPress: () =>
-            Linking.openURL(
-              `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                destLabel
-              )}`
-            ),
-        },
-        { text: "Close", style: "cancel" },
-      ]
+  const isBicycle =
+    String(vehicleType || riderVehicleType || "").trim().toUpperCase() ===
+    "BICYCLE";
+
+  const hasResolvedCoords =
+    typeof resolvedLat === "number" &&
+    typeof resolvedLng === "number" &&
+    Number.isFinite(resolvedLat) &&
+    Number.isFinite(resolvedLng);
+
+  const webDirMode = isBicycle ? "bicycling" : "driving";
+  const appleDirFlag = isBicycle ? "w" : "d";
+  const androidNavMode = isBicycle ? "&mode=b" : "&mode=d";
+
+  const urlsToTry: string[] = [];
+
+  if (hasResolvedCoords) {
+    if (Platform.OS === "ios") {
+      urlsToTry.push(
+        `comgooglemaps://?daddr=${resolvedLat},${resolvedLng}&directionsmode=${webDirMode}`,
+        `maps://?daddr=${resolvedLat},${resolvedLng}&dirflg=${appleDirFlag}`,
+        `waze://?ll=${resolvedLat},${resolvedLng}&navigate=yes`,
+        `https://www.google.com/maps/dir/?api=1&destination=${resolvedLat},${resolvedLng}&travelmode=${webDirMode}`
+      );
+    } else {
+      urlsToTry.push(
+        `google.navigation:q=${resolvedLat},${resolvedLng}${androidNavMode}`,
+        `https://www.google.com/maps/dir/?api=1&destination=${resolvedLat},${resolvedLng}&travelmode=${webDirMode}`,
+        `waze://?ll=${resolvedLat},${resolvedLng}&navigate=yes`
+      );
+    }
+  } else {
+    const encodedQuery = encodeURIComponent(destLabel);
+    urlsToTry.push(
+      `https://www.google.com/maps/search/?api=1&query=${encodedQuery}`
     );
-  };
+  }
+
+  for (const url of urlsToTry) {
+    try {
+      await Linking.openURL(url);
+      return;
+    } catch {
+      // Try next URL in chain
+    }
+  }
+
+  const coordText = hasResolvedCoords
+    ? ` (${resolvedLat!.toFixed(5)}, ${resolvedLng!.toFixed(5)})`
+    : "";
+
+  Alert.alert(
+    "Navigation Fallback",
+    `Could not open a maps app automatically.\nDestination: ${destLabel}${coordText}`,
+    [
+      {
+        text: "Copy Address & Coords",
+        onPress: async () => {
+          await Clipboard.setStringAsync(`${destLabel}${coordText}`);
+          Alert.alert("Copied", "Destination copied to clipboard.");
+        },
+      },
+      {
+        text: "Open Web Maps",
+        onPress: () =>
+          Linking.openURL(
+            `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+              destLabel
+            )}`
+          ),
+      },
+      { text: "Close", style: "cancel" },
+    ]
+  );
+};
+
+
 
   const handleSendMessage = async (overrideText?: string) => {
     const trimmed = (overrideText ?? inputText).trim();

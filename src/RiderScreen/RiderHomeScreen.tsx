@@ -10,6 +10,7 @@ import {
   Easing,
   AppState,
   ActivityIndicator,
+  ScrollView,
 } from "react-native";
 import Mapbox from "@rnmapbox/maps";
 import * as Location from "expo-location";
@@ -41,6 +42,8 @@ export interface IncomingDispatchOrder {
   vehicleType?: string;
   status?: string;
   raw?: any;
+  pickupDistanceText: string;
+  dropoffDistanceText: string;
 }
 
 type Props = {
@@ -193,46 +196,105 @@ async function geocodeLagosPlace(
   return null;
 }
 
+const BROAD_PICKUP_STRINGS = new Set([
+  "",
+  "lagos",
+  "lagos, nigeria",
+  "nigeria",
+  "current location",
+  "pickup location",
+  "unknown",
+]);
+
+function isBroadLabel(val: unknown): boolean {
+  return BROAD_PICKUP_STRINGS.has(String(val ?? "").trim().toLowerCase());
+}
+
+async function reverseGeocodeCoord(
+  coord: [number, number]
+): Promise<string | null> {
+  if (!token) return null;
+  try {
+    const [lng, lat] = coord;
+    const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${lng},${lat}.json?types=address,poi,neighborhood,locality&limit=1&access_token=${encodeURIComponent(
+      token
+    )}`;
+    const res = await fetch(url);
+    const data = await res.json();
+    const feature = data?.features?.[0];
+    const place = String(feature?.place_name || feature?.text || "").trim();
+    if (place && !isBroadLabel(place)) {
+      return place;
+    }
+  } catch {
+    // Ignore transient geocoding error
+  }
+  return null;
+}
+
+
+
 async function buildLegRoute(
   start: [number, number],
-  end: [number, number]
+  end: [number, number],
+  vehicleType: "BICYCLE" | "MOTORCYCLE" | "CAR"
 ): Promise<{
   geometry: GeoJSON.LineString;
   label: string;
   km: number;
 }> {
+  const profile =
+    vehicleType === "BICYCLE" ? "cycling" : "driving";
+
   if (token) {
     try {
-      const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${start[0]},${start[1]};${end[0]},${end[1]}?geometries=geojson&overview=full&access_token=${token}`;
+      const url =
+        `https://api.mapbox.com/directions/v5/mapbox/${profile}/` +
+        `${start[0]},${start[1]};${end[0]},${end[1]}` +
+        `?geometries=geojson&overview=full&access_token=${token}`;
+
       const res = await fetch(url);
+
+      if (!res.ok) {
+        throw new Error(`Mapbox route failed: ${res.status}`);
+      }
+
       const data = await res.json();
       const route = data?.routes?.[0];
+
       if (route?.geometry?.coordinates?.length) {
-        const km = Number(route.distance || 0) / 1000;
-        const mins = Math.max(1, Math.round(Number(route.duration || 0) / 60));
+        const km = Number(route.distance) / 1000;
+        const mins = Math.max(
+          1,
+          Math.round(Number(route.duration) / 60)
+        );
+
         return {
           geometry: route.geometry,
           label: `${km.toFixed(1)} km • ${mins} min`,
           km,
         };
       }
-    } catch {
-      // Fallback below
+    } catch (error) {
+      if (__DEV__) {
+        console.log("Route calculation error:", error);
+      }
     }
   }
 
+  // Fallback is approximate, not a real road distance.
   const km = haversineKm(start, end);
   const mins = Math.max(2, Math.round((km / 22) * 60));
+
   return {
     geometry: {
       type: "LineString",
       coordinates: [start, end],
     },
-    label: `${km.toFixed(1)} km • ${mins} min`,
+    label: `Approx. ${km.toFixed(1)} km • ${mins} min`,
     km,
   };
 }
-
 function normalizeDispatchOrder(
   item: any,
   symbol = "₦",
@@ -716,7 +778,7 @@ export default function RiderHomeScreen({
     dotPulse.setValue(1);
   }, [isOnline, dotPulse, pulseAnim]);
 
-  useEffect(() => {
+   useEffect(() => {
     if (!incomingOrder) {
       setRouteOverlay({
         pickupCoords: null,
@@ -730,6 +792,9 @@ export default function RiderHomeScreen({
     }
 
     let cancelled = false;
+    const activeVehicle = normalizeVehicle(
+      incomingOrder.vehicleType || vehicleType
+    );
 
     (async () => {
       const pCoords =
@@ -741,24 +806,31 @@ export default function RiderHomeScreen({
 
       if (cancelled || !pCoords) return;
 
-      const pickupLeg = await buildLegRoute(riderCoords, pCoords);
+      const resolvedPickupStreet = isBroadLabel(incomingOrder.pickup)
+        ? await reverseGeocodeCoord(pCoords)
+        : null;
+
+      if (cancelled) return;
+
+
+      const pickupLeg = await buildLegRoute(riderCoords, pCoords, activeVehicle);
       const dropoffLeg = dCoords
-        ? await buildLegRoute(pCoords, dCoords)
+        ? await buildLegRoute(pCoords, dCoords, activeVehicle)
         : null;
 
       if (cancelled) return;
 
       const totalKm = pickupLeg.km + (dropoffLeg?.km || 0);
-      const activeVehicle = normalizeVehicle(
-        incomingOrder.vehicleType || vehicleType
-      );
       const fairPayout = computeFairRiderPayout(totalKm, activeVehicle);
 
-      setIncomingOrder((prev) => {
+           setIncomingOrder((prev) => {
         if (!prev || prev.id !== incomingOrder.id) return prev;
         const currentNum = parseNumeric(prev.estimatedEarnings, 0);
         return {
           ...prev,
+          pickup: resolvedPickupStreet || prev.pickup,
+          pickupDistanceText: pickupLeg.label,
+          dropoffDistanceText: dropoffLeg ? dropoffLeg.label : prev.distance,
           distance: `${totalKm.toFixed(1)} km`,
           estimatedEarnings:
             currentNum > 0
@@ -925,6 +997,8 @@ export default function RiderHomeScreen({
       packageType: "Documents & Laptop Box",
       vehicleType,
       status: "PENDING",
+      pickupDistanceText: "1.8 km • 6 min",
+      dropoffDistanceText: "4.6 km • 14 min",
     });
   }, [currencySymbol, vehicleType]);
 
@@ -1309,119 +1383,286 @@ export default function RiderHomeScreen({
       )}
 
       {/* NON-BLOCKING INCOMING REQUEST SHEET SO RIDER STAYS ON MAP & SEES MOVEMENT */}
-      <Modal
-        visible={!!incomingOrder}
-        animationType="slide"
-        transparent
-        onRequestClose={handleDeclineOrder}
-      >
-        <View
-          className="flex-1 justify-end bg-transparent"
-          pointerEvents="box-none"
-        >
-          <View
-            className="rounded-t-[32px] border-t border-slate-800 bg-[#090D16]/95 p-5 shadow-2xl"
-            style={{ paddingBottom: Math.max(insets.bottom + 12, 24) }}
-          >
-            <View className="mb-3 flex-row items-center justify-between">
-              <View className="rounded-full border border-[#E11D48]/40 bg-[#E11D48]/15 px-3 py-1">
-                <Text className="text-[10px] font-black uppercase tracking-wider text-[#FB7185]">
-                  New Delivery Request • #{incomingOrder?.id}
-                </Text>
-              </View>
-              <View className="rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1">
-                <Text className="text-xs font-black text-amber-400">
-                  {timeLeft}s
-                </Text>
-              </View>
+<Modal
+  visible={!!incomingOrder}
+  animationType="slide"
+  transparent
+  statusBarTranslucent
+  onRequestClose={handleDeclineOrder}
+>
+  <View className="flex-1 justify-end bg-black/60">
+    <View
+      className="rounded-t-[30px] border-t border-slate-700 bg-[#090D16]"
+      style={{
+        paddingBottom: Math.max(insets.bottom + 12, 24),
+        maxHeight: "88%",
+      }}
+    >
+      {/* TOP BAR */}
+      <View className="px-5 pt-5">
+        <View className="mb-4 flex-row items-center justify-between">
+          <View className="flex-row items-center gap-2">
+            <View className="h-2.5 w-2.5 rounded-full bg-[#E11D48]" />
+
+            <Text className="text-xs font-black uppercase tracking-widest text-white">
+              Incoming Delivery
+            </Text>
+          </View>
+
+          <View className="rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1.5">
+            <Text className="text-sm font-black text-amber-400">
+              {timeLeft}s
+            </Text>
+          </View>
+        </View>
+
+        {/* PAYOUT + DISTANCE */}
+        <View className="mb-4 rounded-2xl border border-emerald-500/20 bg-[#0D1B19] p-4">
+          <View className="flex-row items-center justify-between">
+            <View className="flex-1">
+              <Text className="mb-1 text-[10px] font-black uppercase tracking-wider text-emerald-400">
+                Estimated Rider Earnings
+              </Text>
+
+              <Text className="text-3xl font-black text-emerald-400">
+                {incomingOrder?.estimatedEarnings}
+              </Text>
             </View>
 
-            <View className="mb-4 flex-row items-baseline justify-between">
-              <View>
-                <Text className="text-[10px] font-bold uppercase text-slate-400">
-                  Fair Rider Payout (85%)
-                </Text>
-                <Text className="text-2xl font-black text-emerald-400">
-                  {incomingOrder?.estimatedEarnings}
+            <View className="items-end">
+              <View className="mb-1 flex-row items-center gap-1.5">
+                <Ionicons
+                  name={getVehicleIconName(
+                    incomingOrder?.vehicleType || vehicleType
+                  )}
+                  size={17}
+                  color="#FFFFFF"
+                />
+
+                <Text className="text-xs font-black text-white">
+                  {normalizeVehicle(
+                    incomingOrder?.vehicleType || vehicleType
+                  )}
                 </Text>
               </View>
-              <View className="items-end">
-                <Text className="text-[10px] font-bold uppercase text-slate-400">
-                  Distance & Vehicle
-                </Text>
-                <Text className="text-xs font-bold text-white">
-                  {incomingOrder?.distance} • {displayedVehicle}
-                </Text>
-              </View>
-            </View>
 
-            <View className="mb-4 rounded-2xl border border-slate-800 bg-[#111B2A] p-3.5">
-              <View className="mb-2.5 flex-row items-center">
-                <View className="mr-3 h-2.5 w-2.5 rounded-full bg-emerald-500" />
-                <View className="flex-1">
-                  <Text className="text-[9px] font-bold uppercase text-slate-400">
-                    Pickup
-                  </Text>
-                  <Text
-                    className="text-xs font-bold text-white"
-                    numberOfLines={1}
-                  >
-                    {incomingOrder?.pickup}
-                  </Text>
-                </View>
-              </View>
-
-              <View className="flex-row items-center">
-                <View className="mr-3 h-2.5 w-2.5 rounded-full bg-[#E11D48]" />
-                <View className="flex-1">
-                  <Text className="text-[9px] font-bold uppercase text-slate-400">
-                    Drop-off
-                  </Text>
-                  <Text
-                    className="text-xs font-bold text-white"
-                    numberOfLines={1}
-                  >
-                    {incomingOrder?.dropoff}
-                  </Text>
-                </View>
-              </View>
-            </View>
-
-            <View className="flex-row gap-3">
-              <TouchableOpacity
-                onPress={handleDeclineOrder}
-                disabled={isActionSubmitting}
-                className="flex-1 items-center justify-center rounded-2xl border border-slate-800 bg-[#111B2A] py-4"
-                activeOpacity={0.8}
-              >
-                <Text className="text-xs font-black uppercase tracking-wider text-slate-300">
-                  Decline
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                onPress={handleAcceptOrder}
-                disabled={isActionSubmitting}
-                className="flex-[2] flex-row items-center justify-center gap-2 rounded-2xl bg-[#E11D48] py-4 shadow-lg"
-                activeOpacity={0.85}
-              >
-                {isActionSubmitting ? (
-                  <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : (
-                  <Ionicons
-                    name="checkmark-circle"
-                    size={18}
-                    color="#FFFFFF"
-                  />
-                )}
-                <Text className="text-xs font-black uppercase tracking-wider text-white">
-                  {isActionSubmitting ? "Accepting..." : "Accept Order"}
-                </Text>
-              </TouchableOpacity>
+              <Text className="text-sm font-bold text-slate-300">
+                {incomingOrder?.distance}
+              </Text>
             </View>
           </View>
         </View>
-      </Modal>
+      </View>
+
+      {/* ORDER DETAILS */}
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: 12 }}
+      >
+        {/* ROUTE */}
+        <View className="mb-4 rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
+          {/* PICKUP */}
+          <View className="flex-row items-start">
+            <View className="mr-3 mt-1 h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15">
+              <Ionicons
+                name="radio-button-on"
+                size={18}
+                color="#10B981"
+              />
+            </View>
+
+            <View className="flex-1">
+              <Text className="mb-1 text-[10px] font-black uppercase tracking-wider text-emerald-400">
+                Pickup Location
+              </Text>
+
+              <Text
+                className="text-sm font-bold leading-5 text-white"
+                numberOfLines={3}
+              >
+                {incomingOrder?.pickup || "Pickup address unavailable"}
+              </Text>
+
+              <View className="mt-2 flex-row items-center gap-1.5">
+                <Ionicons
+                  name="navigate"
+                  size={13}
+                  color="#34D399"
+                />
+
+                <Text className="text-xs font-black text-emerald-400">
+                  Rider → Pickup:{" "}
+                  {incomingOrder?.pickupDistanceText || "Calculating..."}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          {/* ROUTE CONNECTOR */}
+          <View className="ml-[17px] my-2 h-5 border-l-2 border-dashed border-slate-600" />
+
+          {/* DROPOFF */}
+          <View className="flex-row items-start">
+            <View className="mr-3 mt-1 h-9 w-9 items-center justify-center rounded-xl bg-[#E11D48]/15">
+              <Ionicons
+                name="location"
+                size={18}
+                color="#FB7185"
+              />
+            </View>
+
+            <View className="flex-1">
+              <Text className="mb-1 text-[10px] font-black uppercase tracking-wider text-[#FB7185]">
+                Drop-off Location
+              </Text>
+
+              <Text
+                className="text-sm font-bold leading-5 text-white"
+                numberOfLines={3}
+              >
+                {incomingOrder?.dropoff || "Drop-off address unavailable"}
+              </Text>
+
+             <View className="mt-2 flex-row items-center gap-1.5">
+  <Ionicons
+    name="navigate"
+    size={13}
+    color="#FB7185"
+  />
+
+  <Text className="text-xs font-black text-[#FB7185]">
+    Pickup → Customer:{" "}
+    {incomingOrder?.dropoffDistanceText || "Calculating..."}
+  </Text>
+</View>
+            </View>
+          </View>
+        </View>
+
+        {/* PACKAGE + CUSTOMER */}
+        <View className="mb-4 rounded-2xl border border-slate-800 bg-[#111B2A] p-4">
+          <View className="mb-3 flex-row items-center">
+            <View className="mr-3 h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15">
+              <Ionicons
+                name="cube-outline"
+                size={18}
+                color="#38BDF8"
+              />
+            </View>
+
+            <View className="flex-1">
+              <Text className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                Package
+              </Text>
+
+              <Text className="mt-0.5 text-sm font-bold text-white">
+                {incomingOrder?.packageType || "Parcel Delivery"}
+              </Text>
+            </View>
+          </View>
+
+          <View className="h-px bg-slate-800" />
+
+          <View className="mt-3 flex-row items-center">
+            <View className="mr-3 h-9 w-9 items-center justify-center rounded-xl bg-violet-500/15">
+              <Ionicons
+                name="person-outline"
+                size={18}
+                color="#A78BFA"
+              />
+            </View>
+
+            <View className="flex-1">
+              <Text className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                Customer
+              </Text>
+
+              <Text className="mt-0.5 text-sm font-bold text-white">
+                {incomingOrder?.customerName || "Customer"}
+              </Text>
+
+              {!!incomingOrder?.customerPhone && (
+                <Text className="mt-0.5 text-xs font-medium text-slate-300">
+                  {incomingOrder.customerPhone}
+                </Text>
+              )}
+            </View>
+          </View>
+        </View>
+
+        {/* OPTIONAL ORDER INSTRUCTIONS */}
+        {!!(
+          incomingOrder?.raw?.pickup_instructions ||
+          incomingOrder?.raw?.pickup_notes ||
+          incomingOrder?.raw?.delivery_instructions ||
+          incomingOrder?.raw?.dropoff_instructions ||
+          incomingOrder?.raw?.special_instructions ||
+          incomingOrder?.raw?.notes
+        ) && (
+          <View className="mb-4 rounded-2xl border border-amber-500/20 bg-amber-500/5 p-3.5">
+            <View className="mb-1 flex-row items-center gap-2">
+              <Ionicons
+                name="information-circle-outline"
+                size={16}
+                color="#FBBF24"
+              />
+
+              <Text className="text-[10px] font-black uppercase tracking-wider text-amber-400">
+                Customer Instructions
+              </Text>
+            </View>
+
+            <Text className="text-xs font-medium leading-5 text-slate-200">
+              {String(
+                incomingOrder?.raw?.special_instructions ||
+                  incomingOrder?.raw?.notes ||
+                  incomingOrder?.raw?.pickup_instructions ||
+                  incomingOrder?.raw?.pickup_notes ||
+                  incomingOrder?.raw?.delivery_instructions ||
+                  incomingOrder?.raw?.dropoff_instructions
+              )}
+            </Text>
+          </View>
+        )}
+      </ScrollView>
+
+      {/* STICKY ACTION BUTTONS */}
+      <View className="flex-row gap-3 px-5 pt-2">
+        <TouchableOpacity
+          onPress={handleDeclineOrder}
+          disabled={isActionSubmitting}
+          className="flex-1 items-center justify-center rounded-2xl border border-slate-700 bg-[#111B2A] py-4"
+          activeOpacity={0.8}
+        >
+          <Text className="text-xs font-black uppercase tracking-wider text-slate-300">
+            Decline
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={handleAcceptOrder}
+          disabled={isActionSubmitting}
+          className="flex-[2] flex-row items-center justify-center gap-2 rounded-2xl bg-[#E11D48] py-4 shadow-lg"
+          activeOpacity={0.85}
+        >
+          {isActionSubmitting ? (
+            <ActivityIndicator size="small" color="#FFFFFF" />
+          ) : (
+            <Ionicons
+              name="checkmark-circle"
+              size={19}
+              color="#FFFFFF"
+            />
+          )}
+
+          <Text className="text-xs font-black uppercase tracking-wider text-white">
+            {isActionSubmitting ? "Accepting..." : "Accept Order"}
+          </Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  </View>
+</Modal>
     </View>
   );
 }
